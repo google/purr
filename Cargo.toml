@@ -29,3 +29,20 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
+
+[package.metadata.deb]
+maintainer = "Google LLC <purr-maintainers@google.com>"
+copyright = "2022-2026 Google LLC"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+purr is a fast, single-binary terminal UI for viewing, filtering, and searching \
+Android logcat streams and offline log files."""
+depends = "$auto"
+recommends = "adb"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/purr", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/purr/README.md", "644"],
+    ["LICENSE", "usr/share/doc/purr/LICENSE", "644"],
+]
