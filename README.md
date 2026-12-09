@@ -29,7 +29,7 @@ https://github.com/google/purr/assets/126256142/fb41ec9d-f5a7-43be-98be-9d04ed7b
 
 - **Single static binary, zero runtime dependencies beyond `adb`**: No more `zsh`, `fzf`, `perl`, or external `osc52` helper scripts.
 - **Cross-platform**: Runs natively on Linux, macOS, and Windows.
-- **SIMD fuzzy + structured search with match highlighting**: Powered by `nucleo-matcher`, with structured filters (`tag:`, `pid:`, `tid:`, `level:`, `'exact`, `"phrase"`, `!negation`, `/regex/i`) and live inline match highlighting.
+- **Fast substring, SIMD fuzzy & structured search with match highlighting**: Case-insensitive exact substring matching by default (like `purr` v2's `--exact`), opt-in SIMD fuzzy search (`~term` via `nucleo-matcher`), structured filters (`tag:`, `pid:`, `tid:`, `level:`, `"phrase"`, `!negation`, `/regex/i`), and live inline match highlighting.
 - **Multiline stack-trace awareness**: Continuation lines (Java/Kotlin exceptions, `at ...`, `Caused by:`) stay grouped with their parent entry so filtering and jumping never lose stack context.
 - **$O(1)$ Unique Mode (`Ctrl-U`)**: Instant in-memory log deduplication with repeat counts (fixes Issue #10).
 - **Live Stats & Noisy-Tag Inspector (`F8`)**: Real-time level counts, ingestion rate, ring-buffer usage, and Top-N tags with one-key include/exclude filtering.
@@ -164,13 +164,13 @@ Multiple space-separated terms are combined with logical **AND**, and matching s
 
 | Syntax | Example | Behavior |
 | --- | --- | --- |
-| Fuzzy term | `actmgr` | SIMD fuzzy match (`nucleo-matcher`) across log line |
-| Exact substring | `'NullPointer` or `"failed to bind"` | Literal substring match |
+| Substring term (default) | `NullPointer`, `'exact`, `"failed to bind"` | Case-insensitive exact substring match (like `purr` v2 `--exact`) |
+| Fuzzy term | `~actmgr` | Opt-in SIMD fuzzy match (`nucleo-matcher`) across log line |
 | Tag filter | `tag:ActivityManager` | Match entries by log tag (supports `tag:"My Tag"`) |
 | PID / TID filter | `pid:1234`, `tid:5678` | Match entries by process ID or thread ID |
 | Level filter | `level:E`, `level:warn`, `>=W` | Match entries by log severity (`V`/`D`/`I`/`W`/`E`/`F`) |
 | Regex | `/timeout\|refused/i` | Regular expression match (optional `i`/`m`/`s` flags) |
-| Negation | `!noisy`, `!tag:SurfaceFlinger` | Exclude entries matching the clause |
+| Negation | `!noisy`, `!~actmgr`, `!tag:SurfaceFlinger` | Exclude entries matching the clause |
 
 ## Hotkeys
 

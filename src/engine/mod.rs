@@ -47,9 +47,9 @@ pub struct MatchedEntry {
 /// Individual clause parsed from the user's query string.
 #[derive(Debug, Clone)]
 pub enum QueryTerm {
-    /// Fuzzy match (default, scored with `nucleo-matcher`).
+    /// Opt-in fuzzy match (`~term`, scored with `nucleo-matcher`).
     Fuzzy(String),
-    /// Exact substring match (`'term` or `"phrase"`).
+    /// Case-insensitive exact substring match (default for bare terms, `'term`, or `"phrase"`).
     Exact(String),
     /// Tag filter (`tag:ActivityManager`).
     Tag(String),
@@ -361,6 +361,7 @@ impl LogStore {
         });
 
         let has_clauses = !query.clauses.is_empty();
+        let relevance_sort = options.sort_mode == SortMode::Relevance;
 
         for store_index in start_idx..self.entries.len() {
             let entry = &self.entries[store_index];
@@ -418,15 +419,28 @@ impl LogStore {
                             }
                         }
                         QueryTerm::Exact(needle) => {
-                            let matched = query::contains_ignore_ascii_case(&entry.message, needle)
-                                || query::contains_ignore_ascii_case(&entry.tag, needle)
-                                || query::contains_ignore_ascii_case(&entry.raw, needle);
-                            if matched == clause.negated {
-                                all_matched = false;
-                                break;
-                            }
-                            if !clause.negated {
-                                total_score = total_score.saturating_add(100);
+                            if relevance_sort && !clause.negated {
+                                match score_entry_exact(entry, needle) {
+                                    Some(s) => {
+                                        total_score = total_score.saturating_add(s);
+                                    }
+                                    None => {
+                                        all_matched = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let matched =
+                                    query::contains_ignore_ascii_case(&entry.message, needle)
+                                        || query::contains_ignore_ascii_case(&entry.tag, needle)
+                                        || query::contains_ignore_ascii_case(&entry.raw, needle);
+                                if matched == clause.negated {
+                                    all_matched = false;
+                                    break;
+                                }
+                                if !clause.negated {
+                                    total_score = total_score.saturating_add(100);
+                                }
                             }
                         }
                         QueryTerm::Regex(re) => {
@@ -727,6 +741,82 @@ fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
+/// Scores a [`LogEntry`] against a case-insensitive exact substring `needle` for
+/// `SortMode::Relevance`. Higher scores reward exact tag matches, word boundaries,
+/// exact-case matches, earlier match positions, and tighter (higher-ratio) matches.
+#[inline]
+fn score_entry_exact(entry: &LogEntry, needle: &str) -> Option<u32> {
+    if needle.is_empty() {
+        return Some(100);
+    }
+
+    let tag_pos = query::find_ignore_ascii_case(&entry.tag, needle);
+    let msg_pos = query::find_ignore_ascii_case(&entry.message, needle);
+    let raw_pos = if tag_pos.is_none() && msg_pos.is_none() {
+        query::find_ignore_ascii_case(&entry.raw, needle)
+    } else {
+        None
+    };
+
+    if tag_pos.is_none() && msg_pos.is_none() && raw_pos.is_none() {
+        return None;
+    }
+
+    let mut score: u32 = 100;
+
+    if let Some(pos) = tag_pos {
+        if entry.tag.eq_ignore_ascii_case(needle) {
+            score = score.saturating_add(80);
+        } else {
+            score = score.saturating_add(40);
+            score = score.saturating_add(boundary_and_position_bonus(&entry.tag, needle, pos));
+        }
+    }
+
+    if let Some(pos) = msg_pos {
+        score = score.saturating_add(boundary_and_position_bonus(&entry.message, needle, pos));
+        if needle.len().saturating_mul(2) >= entry.message.len() {
+            score = score.saturating_add(15);
+        }
+    } else if let Some(pos) = raw_pos {
+        score = score.saturating_add(boundary_and_position_bonus(&entry.raw, needle, pos) / 2);
+    }
+
+    Some(score)
+}
+
+#[inline]
+fn boundary_and_position_bonus(haystack: &str, needle: &str, pos: usize) -> u32 {
+    let mut bonus: u32 = 0;
+    let bytes = haystack.as_bytes();
+
+    // Leading word boundary (start of string or non-alphanumeric before match).
+    if pos == 0 || !bytes.get(pos - 1).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        bonus += 30;
+    }
+
+    // Trailing word boundary (end of string or non-alphanumeric after match).
+    let end = pos.saturating_add(needle.len());
+    if end >= bytes.len() || !bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        bonus += 20;
+    }
+
+    // Exact-case match bonus.
+    if haystack.is_char_boundary(pos)
+        && haystack.is_char_boundary(end)
+        && end <= haystack.len()
+        && &haystack[pos..end] == needle
+    {
+        bonus += 15;
+    }
+
+    // Earlier occurrence bonus (decays smoothly by position).
+    let pos_penalty = (pos / 4).min(20) as u32;
+    bonus += 20 - pos_penalty;
+
+    bonus
+}
+
 /// Scores a [`LogEntry`] against a fuzzy [`Atom`] using `nucleo-matcher`.
 /// Checks `raw` first (fast path for standard logcat lines), falling back to `message` and `tag`
 /// when `raw` does not contain them (e.g. synthetic or minimal entries).
@@ -887,52 +977,58 @@ mod tests {
     #[test]
     fn query_parser_all_token_types() {
         let q = parse_query(
-            r#"crash !spam 'exact_tok "quoted phrase" !"not this" tag:ActivityManager !tag:"My Tag" pid:1234 !pid:9999 tid:5678 level:W >=E /err\s+\d+/i !/ignore/"#,
+            r#"crash !spam ~actmgr !~noisy 'exact_tok "quoted phrase" !"not this" tag:ActivityManager !tag:"My Tag" pid:1234 !pid:9999 tid:5678 level:W >=E /err\s+\d+/i !/ignore/"#,
         );
         assert!(q.error.is_none(), "unexpected error: {:?}", q.error);
-        assert_eq!(q.clauses.len(), 14);
+        assert_eq!(q.clauses.len(), 16);
 
         assert!(!q.clauses[0].negated);
-        assert!(matches!(&q.clauses[0].term, QueryTerm::Fuzzy(s) if s == "crash"));
+        assert!(matches!(&q.clauses[0].term, QueryTerm::Exact(s) if s == "crash"));
 
         assert!(q.clauses[1].negated);
-        assert!(matches!(&q.clauses[1].term, QueryTerm::Fuzzy(s) if s == "spam"));
+        assert!(matches!(&q.clauses[1].term, QueryTerm::Exact(s) if s == "spam"));
 
         assert!(!q.clauses[2].negated);
-        assert!(matches!(&q.clauses[2].term, QueryTerm::Exact(s) if s == "exact_tok"));
+        assert!(matches!(&q.clauses[2].term, QueryTerm::Fuzzy(s) if s == "actmgr"));
 
-        assert!(!q.clauses[3].negated);
-        assert!(matches!(&q.clauses[3].term, QueryTerm::Exact(s) if s == "quoted phrase"));
+        assert!(q.clauses[3].negated);
+        assert!(matches!(&q.clauses[3].term, QueryTerm::Fuzzy(s) if s == "noisy"));
 
-        assert!(q.clauses[4].negated);
-        assert!(matches!(&q.clauses[4].term, QueryTerm::Exact(s) if s == "not this"));
+        assert!(!q.clauses[4].negated);
+        assert!(matches!(&q.clauses[4].term, QueryTerm::Exact(s) if s == "exact_tok"));
 
         assert!(!q.clauses[5].negated);
-        assert!(matches!(&q.clauses[5].term, QueryTerm::Tag(s) if s == "ActivityManager"));
+        assert!(matches!(&q.clauses[5].term, QueryTerm::Exact(s) if s == "quoted phrase"));
 
         assert!(q.clauses[6].negated);
-        assert!(matches!(&q.clauses[6].term, QueryTerm::Tag(s) if s == "My Tag"));
+        assert!(matches!(&q.clauses[6].term, QueryTerm::Exact(s) if s == "not this"));
 
         assert!(!q.clauses[7].negated);
-        assert!(matches!(&q.clauses[7].term, QueryTerm::Pid(1234)));
+        assert!(matches!(&q.clauses[7].term, QueryTerm::Tag(s) if s == "ActivityManager"));
 
         assert!(q.clauses[8].negated);
-        assert!(matches!(&q.clauses[8].term, QueryTerm::Pid(9999)));
+        assert!(matches!(&q.clauses[8].term, QueryTerm::Tag(s) if s == "My Tag"));
 
         assert!(!q.clauses[9].negated);
-        assert!(matches!(&q.clauses[9].term, QueryTerm::Tid(5678)));
+        assert!(matches!(&q.clauses[9].term, QueryTerm::Pid(1234)));
 
-        assert!(!q.clauses[10].negated);
-        assert!(matches!(&q.clauses[10].term, QueryTerm::Level(LogLevel::Warning)));
+        assert!(q.clauses[10].negated);
+        assert!(matches!(&q.clauses[10].term, QueryTerm::Pid(9999)));
 
         assert!(!q.clauses[11].negated);
-        assert!(matches!(&q.clauses[11].term, QueryTerm::Level(LogLevel::Error)));
+        assert!(matches!(&q.clauses[11].term, QueryTerm::Tid(5678)));
 
         assert!(!q.clauses[12].negated);
-        assert!(matches!(&q.clauses[12].term, QueryTerm::Regex(_)));
+        assert!(matches!(&q.clauses[12].term, QueryTerm::Level(LogLevel::Warning)));
 
-        assert!(q.clauses[13].negated);
-        assert!(matches!(&q.clauses[13].term, QueryTerm::Regex(_)));
+        assert!(!q.clauses[13].negated);
+        assert!(matches!(&q.clauses[13].term, QueryTerm::Level(LogLevel::Error)));
+
+        assert!(!q.clauses[14].negated);
+        assert!(matches!(&q.clauses[14].term, QueryTerm::Regex(_)));
+
+        assert!(q.clauses[15].negated);
+        assert!(matches!(&q.clauses[15].term, QueryTerm::Regex(_)));
     }
 
     #[test]
@@ -940,7 +1036,7 @@ mod tests {
         let q = parse_query("/[unclosed/ valid_term");
         assert!(q.error.is_some());
         assert_eq!(q.clauses.len(), 1);
-        assert!(matches!(&q.clauses[0].term, QueryTerm::Fuzzy(s) if s == "valid_term"));
+        assert!(matches!(&q.clauses[0].term, QueryTerm::Exact(s) if s == "valid_term"));
 
         let q_bad_pid = parse_query("pid:notanumber");
         assert!(q_bad_pid.error.is_some());
@@ -954,7 +1050,12 @@ mod tests {
         let q_path = parse_query("/usr/bin/adb");
         assert!(q_path.error.is_none());
         assert_eq!(q_path.clauses.len(), 1);
-        assert!(matches!(&q_path.clauses[0].term, QueryTerm::Fuzzy(s) if s == "/usr/bin/adb"));
+        assert!(matches!(&q_path.clauses[0].term, QueryTerm::Exact(s) if s == "/usr/bin/adb"));
+
+        // Bare `~` while user is mid-typing is ignored cleanly.
+        let q_tilde = parse_query("~");
+        assert!(q_tilde.error.is_none());
+        assert!(q_tilde.clauses.is_empty());
     }
 
     #[test]
@@ -1026,15 +1127,19 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].entry_id, 4);
 
-        // Fuzzy match (`npeonc` -> NullPointerException in onCreate)
-        let res = store.filter(&parse_query("npeonc"), &opts);
+        // Opt-in fuzzy match (`~npeonc` -> NullPointerException in onCreate)
+        let res = store.filter(&parse_query("~npeonc"), &opts);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].entry_id, 3);
         assert!(res[0].score > 0);
 
-        // Fuzzy match (`npe` ranks NullPointerException highest under Relevance sort)
+        // Bare `npeonc` is exact substring by default, so it does NOT match non-contiguous chars
+        let res = store.filter(&parse_query("npeonc"), &opts);
+        assert!(res.is_empty());
+
+        // Opt-in fuzzy match (`~npe` ranks NullPointerException highest under Relevance sort)
         let rel_res = store.filter(
-            &parse_query("npe"),
+            &parse_query("~npe"),
             &FilterOptions {
                 sort_mode: SortMode::Relevance,
                 ..Default::default()
@@ -1052,6 +1157,54 @@ mod tests {
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].entry_id, 3);
         assert_eq!(res[1].entry_id, 4);
+    }
+
+    #[test]
+    fn bare_term_is_exact_substring_and_tilde_is_fuzzy() {
+        let mut store = LogStore::new(100);
+        // Entry 1: scattered subsequence "t...e...s...t" (should NOT match bare `test`)
+        let e1 = make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Other",
+            "t....e.....s..................t",
+        );
+        // Entry 2: contiguous case-insensitive substring "Test" (SHOULD match bare `test`)
+        let e2 = make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Other",
+            "this is a Test line",
+        );
+        let id1 = store.push(e1.clone());
+        let id2 = store.push(e2.clone());
+
+        let opts = FilterOptions::default();
+
+        // Bare `test` matches ONLY Entry 2
+        let exact_res = store.filter(&parse_query("test"), &opts);
+        assert_eq!(exact_res.len(), 1);
+        assert_eq!(exact_res[0].entry_id, id2);
+
+        // Opt-in `~test` fuzzy-matches BOTH Entry 1 and Entry 2
+        let fuzzy_res = store.filter(&parse_query("~test"), &opts);
+        assert_eq!(fuzzy_res.len(), 2);
+        assert_eq!(fuzzy_res[0].entry_id, id1);
+        assert_eq!(fuzzy_res[1].entry_id, id2);
+
+        // Negated fuzzy `!~test` excludes both
+        assert!(store.filter(&parse_query("!~test"), &opts).is_empty());
+
+        // `compute_match_spans` for bare `test` highlights contiguous "Test", never "t...e...s...t"
+        let q_bare = parse_query("test");
+        assert!(compute_match_spans(&e1, &q_bare).is_empty());
+        let spans = compute_match_spans(&e2, &q_bare);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&e2.message[spans[0].0..spans[0].1], "Test");
     }
 
     #[test]
@@ -1076,7 +1229,7 @@ mod tests {
             "foobar",
         ));
 
-        let q = parse_query("foobar");
+        let q = parse_query("~foobar");
 
         let chrono = store.filter(
             &q,
@@ -1100,6 +1253,37 @@ mod tests {
         assert_eq!(rel[0].entry_id, 2);
         assert_eq!(rel[1].entry_id, 1);
         assert!(rel[0].score > rel[1].score);
+
+        // Exact substring relevance sort: word-boundary / tag / earlier match ranks above mid-word late match
+        let mut exact_store = LogStore::new(100);
+        exact_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Noise",
+            "some very long prefix before xxtestyy inside a word",
+        ));
+        exact_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Test",
+            "test started",
+        ));
+
+        let exact_rel = exact_store.filter(
+            &parse_query("test"),
+            &FilterOptions {
+                sort_mode: SortMode::Relevance,
+                ..Default::default()
+            },
+        );
+        assert_eq!(exact_rel.len(), 2);
+        assert_eq!(exact_rel[0].entry_id, 2);
+        assert_eq!(exact_rel[1].entry_id, 1);
+        assert!(exact_rel[0].score > exact_rel[1].score);
     }
 
     #[test]
@@ -1261,8 +1445,8 @@ mod tests {
         assert_eq!(&entry.message[spans[0].0..spans[0].1], "42");
         assert_eq!(&entry.message[spans[1].0..spans[1].1], "503");
 
-        // Fuzzy match (`npe` -> N, P, E)
-        let spans = compute_match_spans(&entry, &parse_query("npe"));
+        // Opt-in fuzzy match (`~npe` -> N, P, E)
+        let spans = compute_match_spans(&entry, &parse_query("~npe"));
         assert!(!spans.is_empty());
         for &(s, e) in &spans {
             assert!(entry.message.is_char_boundary(s));
@@ -1309,8 +1493,8 @@ mod tests {
         assert_eq!(&entry.message[spans[0].0..spans[0].1], "错误");
         assert_eq!(&entry.message[spans[1].0..spans[1].1], "café");
 
-        // Fuzzy match over multi-byte string: every returned span MUST be valid UTF-8 boundaries
-        let spans = compute_match_spans(&entry, &parse_query("err"));
+        // Opt-in fuzzy match over multi-byte string: every returned span MUST be valid UTF-8 boundaries
+        let spans = compute_match_spans(&entry, &parse_query("~err"));
         assert!(!spans.is_empty());
         for &(s, e) in &spans {
             assert!(entry.message.is_char_boundary(s));

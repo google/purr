@@ -1593,8 +1593,8 @@ fn help_columns(palette: &ThemePalette) -> (Vec<Line<'static>>, Vec<Line<'static
 
     let left = vec![
         heading("Query Syntax"),
-        item("term", "Fuzzy match (nucleo)"),
-        item("'exact / \"...\"", "Exact substring / phrase"),
+        item("term / \"...\"", "Case-insensitive substring"),
+        item("~term", "Opt-in fuzzy (~actmgr)"),
         item("tag:Name", "Filter by logcat tag"),
         item("pid: / tid:", "Filter by PID or TID"),
         item("level:E | >=W", "Minimum log level"),

@@ -210,8 +210,9 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     None
 }
 
-/// Parses a search query supporting fuzzy terms, `'exact`, `"quoted"`, `!negation`,
-/// `tag:<name>`, `pid:<num>`, `tid:<num>`, `level:<lvl>` (or `>=<lvl>`), `pkg:<name>`, and `/regex/`.
+/// Parses a search query supporting exact-by-default substring terms (`term`, `'exact`,
+/// `"quoted"`), opt-in fuzzy terms (`~term`), `!negation`, `tag:<name>`, `pid:<num>`,
+/// `tid:<num>`, `level:<lvl>` (or `>=<lvl>`), `pkg:<name>`, and `/regex/`.
 pub fn parse_query(input: &str) -> ParsedQuery {
     let mut parsed = ParsedQuery {
         raw: input.to_owned(),
@@ -254,8 +255,19 @@ pub fn parse_query(input: &str) -> ParsedQuery {
         }
 
         let body = token.body.as_str();
-        // Ignore bare `!` or `'` while user is mid-typing.
-        if body.is_empty() || body == "!" || body == "'" {
+        // Ignore bare `!`, `'`, or `~` while user is mid-typing.
+        if body.is_empty() || body == "!" || body == "'" || body == "~" {
+            continue;
+        }
+
+        // Opt-in fuzzy term prefixed with `~` (e.g. `~actmgr`, `!~spam`).
+        if let Some(fuzzy) = body.strip_prefix('~') {
+            if !fuzzy.is_empty() {
+                parsed.clauses.push(QueryClause {
+                    negated: token.negated,
+                    term: QueryTerm::Fuzzy(fuzzy.to_owned()),
+                });
+            }
             continue;
         }
 
@@ -360,10 +372,10 @@ pub fn parse_query(input: &str) -> ParsedQuery {
             continue;
         }
 
-        // Default: fuzzy term.
+        // Default: case-insensitive exact substring match (matching purr v2's `fzf --exact`).
         parsed.clauses.push(QueryClause {
             negated: token.negated,
-            term: QueryTerm::Fuzzy(token.body),
+            term: QueryTerm::Exact(token.body),
         });
     }
 
@@ -460,16 +472,16 @@ pub fn toggle_negated_tag_in_query(query: &str, tag: &str) -> String {
     kept.join(" ")
 }
 
-/// Zero-allocation ASCII case-insensitive substring check (falls back to Unicode lowercase
-/// only when either string contains non-ASCII characters).
+/// Zero-allocation ASCII case-insensitive substring search returning the starting byte index
+/// (falls back to Unicode lowercase only when either string contains non-ASCII characters).
 #[inline]
-pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+pub(crate) fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
-        return true;
+        return Some(0);
     }
     if haystack.is_ascii() && needle.is_ascii() {
         if needle.len() > haystack.len() {
-            return false;
+            return None;
         }
         let h = haystack.as_bytes();
         let n = needle.as_bytes();
@@ -477,11 +489,18 @@ pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         let last_start = h.len() - n.len();
         for i in 0..=last_start {
             if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
-                return true;
+                return Some(i);
             }
         }
-        false
+        None
     } else {
-        haystack.to_lowercase().contains(&needle.to_lowercase())
+        haystack.to_lowercase().find(&needle.to_lowercase())
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (falls back to Unicode lowercase
+/// only when either string contains non-ASCII characters).
+#[inline]
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    find_ignore_ascii_case(haystack, needle).is_some()
 }
