@@ -87,6 +87,72 @@ pub fn parse_ansi_line(input: &str, base_style: Style) -> Vec<Span<'static>> {
     spans
 }
 
+/// Overlays search match highlight ranges (byte offsets relative to the concatenated
+/// plain text of `spans`) onto ANSI-styled `spans`, preserving existing ANSI styles
+/// outside highlighted regions and never slicing inside a multi-byte UTF-8 character.
+pub fn apply_highlight_spans(
+    spans: Vec<Span<'static>>,
+    ranges: &[(usize, usize)],
+    highlight_style: Style,
+) -> Vec<Span<'static>> {
+    if ranges.is_empty() {
+        return spans;
+    }
+
+    let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
+    let mut global_offset = 0usize;
+
+    for span in spans {
+        let text = span.content.as_ref();
+        let span_len = text.len();
+        let span_start = global_offset;
+        let span_end = span_start + span_len;
+        global_offset = span_end;
+
+        if span_len == 0 {
+            continue;
+        }
+
+        // Collect local byte segments overlapping this span.
+        let mut cursor = 0usize;
+        for &(r_start, r_end) in ranges {
+            if r_end <= span_start || r_start >= span_end {
+                continue;
+            }
+            let local_start = clamp_to_char_boundary(text, r_start.saturating_sub(span_start));
+            let local_end = clamp_to_char_boundary(text, r_end.min(span_end) - span_start);
+            if local_end <= local_start {
+                continue;
+            }
+            if local_start > cursor {
+                out.push(Span::styled(text[cursor..local_start].to_owned(), span.style));
+            }
+            let start_pos = local_start.max(cursor);
+            if local_end > start_pos {
+                out.push(Span::styled(
+                    text[start_pos..local_end].to_owned(),
+                    highlight_style,
+                ));
+                cursor = local_end;
+            }
+        }
+
+        if cursor < span_len {
+            out.push(Span::styled(text[cursor..].to_owned(), span.style));
+        }
+    }
+
+    out
+}
+
+fn clamp_to_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn apply_sgr(params: &str, base_style: Style, style: &mut Style) {
     if params.is_empty() {
         *style = base_style;

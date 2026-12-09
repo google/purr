@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
-use crate::model::{LogEntry, LogLevel, SortMode, StreamMode};
+use crate::model::{LogEntry, LogLevel, SortMode, StoreStats, StreamMode, TagStat};
 
 pub use query::{add_tag_to_query, parse_query, toggle_negated_tag_in_query};
 
@@ -110,6 +110,10 @@ pub struct LogStore {
     next_id: u64,
     /// O(1) map from `dedup_hash` to its live occurrence count in `entries`.
     dedup_counts: HashMap<u64, usize>,
+    /// O(1) per-level counts indexed by [`LogLevel::index`].
+    level_counts: [usize; LogLevel::COUNT],
+    /// O(1) per-tag occurrence counts for the Live Stats & Noisy-Tag Inspector (`F8`).
+    tag_counts: HashMap<String, usize>,
 }
 
 impl Default for LogStore {
@@ -126,6 +130,8 @@ impl LogStore {
             max_lines: cap,
             next_id: 1,
             dedup_counts: HashMap::new(),
+            level_counts: [0; LogLevel::COUNT],
+            tag_counts: HashMap::new(),
         }
     }
 
@@ -143,10 +149,28 @@ impl LogStore {
                         self.dedup_counts.remove(&evicted.dedup_hash);
                     }
                 }
+                self.level_counts[evicted.level.index()] =
+                    self.level_counts[evicted.level.index()].saturating_sub(1);
+                if !evicted.tag.is_empty() {
+                    if let Some(count) = self.tag_counts.get_mut(&evicted.tag) {
+                        *count -= 1;
+                        if *count == 0 {
+                            self.tag_counts.remove(&evicted.tag);
+                        }
+                    }
+                }
             }
         }
 
         *self.dedup_counts.entry(entry.dedup_hash).or_insert(0) += 1;
+        self.level_counts[entry.level.index()] += 1;
+        if !entry.tag.is_empty() {
+            if let Some(count) = self.tag_counts.get_mut(&entry.tag) {
+                *count += 1;
+            } else {
+                self.tag_counts.insert(entry.tag.clone(), 1);
+            }
+        }
         self.entries.push_back(entry);
         id
     }
@@ -158,10 +182,40 @@ impl LogStore {
         }
     }
 
-    /// Clears all entries and resets deduplication indexes.
+    /// Clears all entries and resets deduplication and stats indexes.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.dedup_counts.clear();
+        self.level_counts = [0; LogLevel::COUNT];
+        self.tag_counts.clear();
+    }
+
+    /// Returns a real-time statistics snapshot (`F8` Live Stats & Noisy-Tag Inspector),
+    /// with `top_tags` sorted descending by count and tie-broken alphabetically.
+    pub fn stats(&self, top_n: usize) -> StoreStats {
+        let mut tags: Vec<(&String, usize)> = self
+            .tag_counts
+            .iter()
+            .map(|(tag, &count)| (tag, count))
+            .collect();
+        tags.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+        let top_tags = tags
+            .into_iter()
+            .take(top_n)
+            .map(|(tag, count)| TagStat {
+                tag: tag.clone(),
+                count,
+            })
+            .collect();
+
+        StoreStats {
+            total: self.entries.len(),
+            max_lines: self.max_lines,
+            level_counts: self.level_counts,
+            unique_templates: self.dedup_counts.len(),
+            top_tags,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -509,6 +563,168 @@ impl LogStore {
             .unwrap_or(0)
             .min(u32::MAX as usize) as u32
     }
+}
+
+/// Computes sorted, merged, non-overlapping byte-range spans `(start, end)` within
+/// `entry.message` (guaranteed to lie on valid UTF-8 char boundaries) for all positive
+/// text-matching query clauses (`Fuzzy`, `Exact`, and `Regex`).
+///
+/// Negated (`!`) clauses and metadata-only clauses (`tag:`, `pid:`, `tid:`, `level:`) are skipped.
+pub fn compute_match_spans(entry: &LogEntry, query: &ParsedQuery) -> Vec<(usize, usize)> {
+    let msg = entry.message.as_str();
+    if msg.is_empty() || query.clauses.is_empty() {
+        return Vec::new();
+    }
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut matcher: Option<Matcher> = None;
+    let mut utf32_buf: Vec<char> = Vec::new();
+    let mut indices_buf: Vec<u32> = Vec::new();
+    let mut char_byte_bounds: Option<Vec<(usize, usize)>> = None;
+
+    for clause in &query.clauses {
+        if clause.negated {
+            continue;
+        }
+        match &clause.term {
+            QueryTerm::Fuzzy(pat) => {
+                if pat.is_empty() {
+                    continue;
+                }
+                let atom = Atom::new(
+                    pat,
+                    CaseMatching::Smart,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                    false,
+                );
+                let m = matcher.get_or_insert_with(|| Matcher::new(Config::DEFAULT));
+                utf32_buf.clear();
+                indices_buf.clear();
+                let haystack = Utf32Str::new(msg, &mut utf32_buf);
+                if atom.indices(haystack, m, &mut indices_buf).is_some() {
+                    if msg.is_ascii() {
+                        for &idx in &indices_buf {
+                            let b = idx as usize;
+                            if b < msg.len() {
+                                spans.push((b, b + 1));
+                            }
+                        }
+                    } else {
+                        let bounds = char_byte_bounds.get_or_insert_with(|| {
+                            msg.char_indices()
+                                .map(|(b, ch)| (b, b + ch.len_utf8()))
+                                .collect()
+                        });
+                        for &idx in &indices_buf {
+                            if let Some(&range) = bounds.get(idx as usize) {
+                                spans.push(range);
+                            }
+                        }
+                    }
+                }
+            }
+            QueryTerm::Exact(needle) => {
+                collect_exact_spans_ignore_case(msg, needle, &mut spans);
+            }
+            QueryTerm::Regex(re) => {
+                for m in re.find_iter(msg) {
+                    if m.start() < m.end() {
+                        spans.push((m.start(), m.end()));
+                    }
+                }
+            }
+            QueryTerm::Tag(_) | QueryTerm::Pid(_) | QueryTerm::Tid(_) | QueryTerm::Level(_) => {}
+        }
+    }
+
+    merge_spans(spans)
+}
+
+/// Finds all non-overlapping case-insensitive byte-range occurrences of `needle` in `haystack`,
+/// preserving strict UTF-8 char boundaries even for multi-byte Unicode characters whose
+/// lowercase expansion changes byte length (e.g. `İ` -> `i\u{0307}`).
+fn collect_exact_spans_ignore_case(haystack: &str, needle: &str, out: &mut Vec<(usize, usize)>) {
+    if needle.is_empty() || haystack.is_empty() {
+        return;
+    }
+
+    if haystack.is_ascii() && needle.is_ascii() {
+        if needle.len() > haystack.len() {
+            return;
+        }
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        let first = n[0].to_ascii_lowercase();
+        let mut i = 0;
+        let last_start = h.len() - n.len();
+        while i <= last_start {
+            if h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                out.push((i, i + n.len()));
+                i += n.len();
+            } else {
+                i += 1;
+            }
+        }
+        return;
+    }
+
+    // Unicode-safe path: expand each haystack char to lowercase while tracking its original
+    // `(byte_start, byte_end)` in `haystack`.
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return;
+    }
+
+    let mut lowered_chars: Vec<(char, usize, usize)> = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            lowered_chars.push((lc, byte_start, byte_end));
+        }
+    }
+
+    if needle_chars.len() > lowered_chars.len() {
+        return;
+    }
+
+    let nlen = needle_chars.len();
+    let mut i = 0;
+    while i + nlen <= lowered_chars.len() {
+        let matched = (0..nlen).all(|k| lowered_chars[i + k].0 == needle_chars[k]);
+        if matched {
+            let start = lowered_chars[i].1;
+            let end = lowered_chars[i + nlen - 1].2;
+            if start < end {
+                out.push((start, end));
+            }
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Sorts and merges overlapping or adjacent byte-range spans `(start, end)`.
+fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 /// Scores a [`LogEntry`] against a fuzzy [`Atom`] using `nucleo-matcher`.
@@ -1021,5 +1237,181 @@ mod tests {
         // Empty tag is a no-op
         assert_eq!(add_tag_to_query("crash", "   "), "crash");
         assert_eq!(toggle_negated_tag_in_query("crash", ""), "crash");
+    }
+
+    #[test]
+    fn compute_match_spans_fuzzy_exact_regex_and_negation() {
+        let entry = make_entry(
+            None,
+            Some(1234),
+            Some(5678),
+            LogLevel::Error,
+            "ActivityManager",
+            "NullPointerException at FooBar.java:42 (code 503)",
+        );
+
+        // Exact case-insensitive match (all occurrences)
+        let spans = compute_match_spans(&entry, &parse_query("'foobar"));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&entry.message[spans[0].0..spans[0].1], "FooBar");
+
+        // Regex match
+        let spans = compute_match_spans(&entry, &parse_query(r"/\d+/"));
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&entry.message[spans[0].0..spans[0].1], "42");
+        assert_eq!(&entry.message[spans[1].0..spans[1].1], "503");
+
+        // Fuzzy match (`npe` -> N, P, E)
+        let spans = compute_match_spans(&entry, &parse_query("npe"));
+        assert!(!spans.is_empty());
+        for &(s, e) in &spans {
+            assert!(entry.message.is_char_boundary(s));
+            assert!(entry.message.is_char_boundary(e));
+            assert!(s < e);
+        }
+
+        // Overlapping / adjacent spans merged into non-overlapping sorted ranges
+        let spans = compute_match_spans(&entry, &parse_query(r#""NullPointer" "PointerException""#));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            &entry.message[spans[0].0..spans[0].1],
+            "NullPointerException"
+        );
+
+        // Negated and metadata-only terms produce no spans
+        let spans = compute_match_spans(
+            &entry,
+            &parse_query("!NullPointer !/42/ tag:ActivityManager pid:1234 tid:5678 level:E"),
+        );
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn compute_match_spans_unicode_safety() {
+        // Multi-byte UTF-8: emoji (4 bytes), CJK (3 bytes), Turkish İ (2 bytes -> 3 bytes lowercase)
+        let entry = make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Unicode",
+            "🚀 错误 İstanbul café ERROR",
+        );
+
+        // Exact ASCII match after multi-byte prefix
+        let spans = compute_match_spans(&entry, &parse_query("'error"));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&entry.message[spans[0].0..spans[0].1], "ERROR");
+
+        // Exact Unicode case-insensitive match including Turkish İ and accented é
+        let spans = compute_match_spans(&entry, &parse_query(r#""café" "错误""#));
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&entry.message[spans[0].0..spans[0].1], "错误");
+        assert_eq!(&entry.message[spans[1].0..spans[1].1], "café");
+
+        // Fuzzy match over multi-byte string: every returned span MUST be valid UTF-8 boundaries
+        let spans = compute_match_spans(&entry, &parse_query("err"));
+        assert!(!spans.is_empty());
+        for &(s, e) in &spans {
+            assert!(entry.message.is_char_boundary(s));
+            assert!(entry.message.is_char_boundary(e));
+            assert!(s < e);
+            let _slice = &entry.message[s..e];
+        }
+    }
+
+    #[test]
+    fn store_stats_push_eviction_clear_and_top_n() {
+        let mut store = LogStore::new(4);
+
+        // Push 4 entries:
+        // 1: Info, TagB, "a"
+        // 2: Error, TagA, "b"
+        // 3: Error, TagB, "c"
+        // 4: Warning, TagA, "b" (same tag, different level/hash)
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Info, "TagB", "a"));
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Error, "TagA", "b"));
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Error, "TagB", "c"));
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Warning, "TagA", "b"));
+
+        let s = store.stats(10);
+        assert_eq!(s.total, 4);
+        assert_eq!(s.max_lines, 4);
+        assert_eq!(s.unique_templates, 4);
+        assert_eq!(s.level_counts[LogLevel::Info.index()], 1);
+        assert_eq!(s.level_counts[LogLevel::Warning.index()], 1);
+        assert_eq!(s.level_counts[LogLevel::Error.index()], 2);
+        // Tie-breaking: TagA (2) before TagB (2) alphabetically
+        assert_eq!(
+            s.top_tags,
+            vec![
+                TagStat {
+                    tag: "TagA".into(),
+                    count: 2
+                },
+                TagStat {
+                    tag: "TagB".into(),
+                    count: 2
+                },
+            ]
+        );
+
+        // Respects top_n limit
+        let s_top1 = store.stats(1);
+        assert_eq!(s_top1.top_tags.len(), 1);
+        assert_eq!(s_top1.top_tags[0].tag, "TagA");
+
+        // Push 5th entry (Fatal, TagC) -> evicts entry 1 (Info, TagB)
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
+        let s2 = store.stats(10);
+        assert_eq!(s2.total, 4);
+        assert_eq!(s2.level_counts[LogLevel::Info.index()], 0);
+        assert_eq!(s2.level_counts[LogLevel::Fatal.index()], 1);
+        assert_eq!(s2.level_counts[LogLevel::Error.index()], 2);
+        assert_eq!(s2.level_counts[LogLevel::Warning.index()], 1);
+        assert_eq!(
+            s2.top_tags,
+            vec![
+                TagStat {
+                    tag: "TagA".into(),
+                    count: 2
+                },
+                TagStat {
+                    tag: "TagB".into(),
+                    count: 1
+                },
+                TagStat {
+                    tag: "TagC".into(),
+                    count: 1
+                },
+            ]
+        );
+
+        // Push 3 more TagC entries -> evicts TagA, TagB, TagA so only TagC remains
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
+        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
+        let s3 = store.stats(10);
+        assert_eq!(s3.total, 4);
+        assert_eq!(s3.unique_templates, 1);
+        assert_eq!(s3.level_counts[LogLevel::Fatal.index()], 4);
+        assert_eq!(s3.level_counts[LogLevel::Error.index()], 0);
+        assert_eq!(
+            s3.top_tags,
+            vec![TagStat {
+                tag: "TagC".into(),
+                count: 4
+            }]
+        );
+        assert!(!store.tag_counts.contains_key("TagA"));
+        assert!(!store.tag_counts.contains_key("TagB"));
+
+        // Clear resets everything
+        store.clear();
+        let s_empty = store.stats(10);
+        assert_eq!(s_empty.total, 0);
+        assert_eq!(s_empty.unique_templates, 0);
+        assert_eq!(s_empty.level_counts, [0; LogLevel::COUNT]);
+        assert!(s_empty.top_tags.is_empty());
     }
 }

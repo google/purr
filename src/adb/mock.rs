@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::sync::{mpsc, watch};
 
-use crate::adb::parser::parse_logcat_line;
+use crate::adb::parser::parse_logcat_lines;
 use crate::adb::sanitize::{
     sanitize_filename_component, validate_extra_logcat_args, validate_logcat_timestamp,
     validate_package_name,
@@ -81,11 +81,7 @@ impl AdbClient for MockAdbClient {
             }
 
             if !lines.is_empty() {
-                let entries = lines
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, raw)| parse_logcat_line(raw, (idx as u64) + 1))
-                    .collect();
+                let entries = parse_logcat_lines(lines.iter().map(String::as_str));
                 if tx.send(LogcatStreamEvent::Batch(entries)).await.is_err() {
                     return;
                 }

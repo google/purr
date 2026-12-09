@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
+use crossterm::cursor::Show;
+use crossterm::event::DisableMouseCapture;
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
 
@@ -29,7 +31,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
         let mut stdout = std::io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, Show);
         let _ = stdout.flush();
         default_hook(panic_info);
     }));

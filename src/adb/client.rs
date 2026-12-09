@@ -18,6 +18,7 @@
 //! explicit `.arg(...)` / `.args(...)` vectors and `.kill_on_drop(true)`. There is ZERO
 //! host shell (`sh -c`, `cmd /C`, `eval`) anywhere in this module.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -30,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use crate::adb::parser::{
-    parse_devices_output, parse_gms_version, parse_logcat_line, parse_pidof_output,
+    parse_devices_output, parse_gms_version, parse_pidof_output, LogcatLineParser,
 };
 use crate::adb::sanitize::{
     sanitize_filename_component, validate_extra_logcat_args, validate_logcat_timestamp,
@@ -426,6 +427,72 @@ impl AdbClient for RealAdbClient {
     }
 }
 
+/// Tracks raw lines emitted at the most recent valid logcat timestamp so reconnecting with
+/// inclusive `adb logcat -T <last_ts>` never replays already-emitted boundary lines.
+#[derive(Debug, Default)]
+struct BoundaryDeduper {
+    last_valid_ts: Option<String>,
+    /// Multiset of raw lines emitted at `last_valid_ts` (counts handle identical lines in the same ms).
+    emitted_at_last_ts: HashMap<String, usize>,
+    /// Remaining boundary duplicates to suppress on the current reconnected stream.
+    pending_skip: HashMap<String, usize>,
+}
+
+impl BoundaryDeduper {
+    fn new(initial_ts: Option<String>) -> Self {
+        Self {
+            last_valid_ts: initial_ts,
+            emitted_at_last_ts: HashMap::new(),
+            pending_skip: HashMap::new(),
+        }
+    }
+
+    fn last_valid_ts(&self) -> Option<&str> {
+        self.last_valid_ts.as_deref()
+    }
+
+    /// Arms boundary deduplication for a new reconnected stream using the lines already
+    /// emitted at `last_valid_ts`.
+    fn begin_reconnect(&mut self) {
+        if self.last_valid_ts.is_some() && !self.emitted_at_last_ts.is_empty() {
+            self.pending_skip = self.emitted_at_last_ts.clone();
+        } else {
+            self.pending_skip.clear();
+        }
+    }
+
+    /// Returns `true` if `entry` is a replayed boundary duplicate that should be skipped.
+    /// Otherwise records `entry` as emitted and returns `false`.
+    fn should_skip_and_record(&mut self, entry: &LogEntry) -> bool {
+        if !self.pending_skip.is_empty() {
+            if entry.timestamp.as_deref() == self.last_valid_ts.as_deref() {
+                if let Some(remaining) = self.pending_skip.get_mut(&entry.raw) {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.pending_skip.remove(&entry.raw);
+                    }
+                    return true;
+                }
+            } else if entry.timestamp.is_some() {
+                // Moved past the boundary timestamp; no further duplicates possible.
+                self.pending_skip.clear();
+            }
+        }
+
+        if let Some(ref ts) = entry.timestamp {
+            if validate_logcat_timestamp(ts) {
+                if self.last_valid_ts.as_deref() != Some(ts.as_str()) {
+                    self.last_valid_ts = Some(ts.clone());
+                    self.emitted_at_last_ts.clear();
+                }
+                *self.emitted_at_last_ts.entry(entry.raw.clone()).or_insert(0) += 1;
+            }
+        }
+
+        false
+    }
+}
+
 async fn run_logcat_stream_loop(
     adb_path: PathBuf,
     config: LogcatStreamConfig,
@@ -433,7 +500,8 @@ async fn run_logcat_stream_loop(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut next_id: u64 = 1;
-    let mut last_valid_ts = config.since_timestamp.clone();
+    let mut deduper = BoundaryDeduper::new(config.since_timestamp.clone());
+    let mut parser = LogcatLineParser::new();
     let mut attempt: u32 = 0;
 
     loop {
@@ -453,7 +521,7 @@ async fn run_logcat_stream_loop(
         let args = build_logcat_args(
             &config.serial,
             &config.extra_args,
-            last_valid_ts.as_deref(),
+            deduper.last_valid_ts(),
         );
 
         let mut cmd = Command::new(&adb_path);
@@ -506,6 +574,11 @@ async fn run_logcat_stream_loop(
             break;
         }
 
+        parser.reset();
+        if attempt > 0 {
+            deduper.begin_reconnect();
+        }
+
         let mut reader = BufReader::new(stdout);
         let mut raw_buf: Vec<u8> = Vec::with_capacity(512);
         let mut batch: Vec<LogEntry> = Vec::with_capacity(STREAM_BATCH_MAX);
@@ -540,14 +613,14 @@ async fn run_logcat_stream_loop(
                                 raw_buf.pop();
                             }
                             let line = String::from_utf8_lossy(&raw_buf);
-                            let entry = parse_logcat_line(&line, next_id);
-                            next_id = next_id.saturating_add(1);
-                            if let Some(ref ts) = entry.timestamp {
-                                if validate_logcat_timestamp(ts) {
-                                    last_valid_ts = Some(ts.clone());
-                                }
-                            }
+                            let entry = parser.parse_line(&line, next_id);
                             raw_buf.clear();
+
+                            if deduper.should_skip_and_record(&entry) {
+                                continue;
+                            }
+
+                            next_id = next_id.saturating_add(1);
                             batch.push(entry);
 
                             if batch.len() >= STREAM_BATCH_MAX {
@@ -721,6 +794,45 @@ mod tests {
         assert!(err.is_err());
     }
 
+    #[test]
+    fn boundary_deduper_skips_replayed_lines_and_keeps_new_ones() {
+        let mut parser = LogcatLineParser::new();
+        let mut deduper = BoundaryDeduper::new(None);
+
+        let l1 = parser.parse_line("01-15 12:34:56.789  100  200 E TagA: crash", 1);
+        let l2 = parser.parse_line("\tat com.example.Foo.run(Foo.java:10)", 2);
+        let l3 = parser.parse_line("01-15 12:34:56.789  100  200 E TagA: crash", 3);
+        assert!(!deduper.should_skip_and_record(&l1));
+        assert!(!deduper.should_skip_and_record(&l2));
+        assert!(!deduper.should_skip_and_record(&l3));
+        assert_eq!(deduper.last_valid_ts(), Some("01-15 12:34:56.789"));
+
+        // Simulate reconnect with `-T 01-15 12:34:56.789`.
+        parser.reset();
+        deduper.begin_reconnect();
+
+        // Banner does not clear pending skips.
+        let banner = parser.parse_line("--------- beginning of main", 4);
+        assert!(!deduper.should_skip_and_record(&banner));
+
+        // Exact boundary replays (including the 2 identical lines and continuation) are skipped.
+        let r1 = parser.parse_line("01-15 12:34:56.789  100  200 E TagA: crash", 4);
+        let r2 = parser.parse_line("\tat com.example.Foo.run(Foo.java:10)", 4);
+        let r3 = parser.parse_line("01-15 12:34:56.789  100  200 E TagA: crash", 4);
+        assert!(deduper.should_skip_and_record(&r1));
+        assert!(deduper.should_skip_and_record(&r2));
+        assert!(deduper.should_skip_and_record(&r3));
+
+        // A 3rd identical line at the same ms (genuinely new!) is NOT skipped.
+        let new_same_ms = parser.parse_line("01-15 12:34:56.789  100  200 E TagA: crash", 4);
+        assert!(!deduper.should_skip_and_record(&new_same_ms));
+
+        // Moving to a newer timestamp clears pending skips and advances `last_valid_ts`.
+        let next = parser.parse_line("01-15 12:34:57.000  100  200 I TagB: next", 5);
+        assert!(!deduper.should_skip_and_record(&next));
+        assert_eq!(deduper.last_valid_ts(), Some("01-15 12:34:57.000"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn real_adb_client_subprocess_and_reconnect_flow() {
@@ -783,10 +895,16 @@ if [ "$1" = "-s" ] && [ "$3" = "logcat" ]; then
     count=$((count + 1))
     echo "$count" > "{count}"
     if [ "$count" -eq 1 ]; then
-        echo "01-15 12:34:56.789  100  200 I FirstTag: first line"
+        echo "01-15 12:34:56.789  100  200 E FirstTag: first line"
+        printf '\tat com.example.App.crash(App.java:10)\n'
         exit 1
     else
         printf '%s\n' "$@" > "{marker}"
+        # Simulate inclusive `-T 01-15 12:34:56.789` replaying the boundary lines before new ones.
+        echo "--------- beginning of main"
+        echo "01-15 12:34:56.789  100  200 E FirstTag: first line"
+        printf '\tat com.example.App.crash(App.java:10)\n'
+        echo "01-15 12:34:56.789  100  200 I SameMsNewTag: new line at boundary ms"
         echo "01-15 12:34:57.000  100  200 W SecondTag: resumed line"
         sleep 30
     fi
@@ -845,7 +963,8 @@ exit 1
             .to_string_lossy()
             .starts_with("bugreport_Pixel_7_Pro_SER123_"));
 
-        // Verify logcat stream receives first line, auto-reconnects with -T, receives resumed line,
+        // Verify logcat stream receives first line + continuation, auto-reconnects with -T,
+        // deduplicates the replayed boundary lines, emits new same-ms & resumed lines,
         // and terminates cleanly on stop().
         let mut handle = client
             .spawn_logcat_stream(LogcatStreamConfig {
@@ -855,7 +974,9 @@ exit 1
             })
             .unwrap();
 
-        let mut saw_first = false;
+        let mut first_count = 0usize;
+        let mut cont_count = 0usize;
+        let mut saw_same_ms_new = false;
         let mut saw_reconnecting = false;
         let mut saw_second = false;
 
@@ -868,8 +989,16 @@ exit 1
             match ev {
                 LogcatStreamEvent::Batch(entries) => {
                     for e in entries {
-                        if e.tag == "FirstTag" {
-                            saw_first = true;
+                        if e.tag == "FirstTag" && !e.is_continuation {
+                            first_count += 1;
+                        }
+                        if e.tag == "FirstTag" && e.is_continuation {
+                            cont_count += 1;
+                            assert_eq!(e.level, crate::model::LogLevel::Error);
+                            assert_eq!(e.pid, Some(100));
+                        }
+                        if e.tag == "SameMsNewTag" {
+                            saw_same_ms_new = true;
                         }
                         if e.tag == "SecondTag" {
                             saw_second = true;
@@ -884,8 +1013,10 @@ exit 1
             }
         }
 
-        assert!(saw_first, "expected FirstTag entry before disconnect");
+        assert_eq!(first_count, 1, "replayed boundary FirstTag line must be deduplicated");
+        assert_eq!(cont_count, 1, "replayed boundary stack frame must be deduplicated");
         assert!(saw_reconnecting, "expected Reconnecting state after EOF");
+        assert!(saw_same_ms_new, "expected genuinely new line at boundary ms to be emitted");
         assert!(saw_second, "expected SecondTag entry after reconnect");
 
         let reconnect_args = std::fs::read_to_string(&reconnect_marker).unwrap();

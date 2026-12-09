@@ -14,18 +14,25 @@
 
 //! Core TUI application state and pure state-management helpers.
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
+
+use ratatui::layout::Rect;
 
 use crate::cli::CliArgs;
 use crate::config::AppConfig;
 use crate::engine::{parse_query, FilterOptions, LogStore, MatchedEntry, ParsedQuery};
 use crate::model::{
-    ConnectionState, DeviceInfo, LogEntry, PreviewMode, SortMode, StreamMode, Toast,
+    ConnectionState, DeviceInfo, ExportFormat, FilterPreset, LogEntry, LogLevel, PreviewMode,
+    SortMode, StreamMode, TagStat, ThemeName, Toast,
 };
 
 /// Default toast visibility duration.
 pub const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(4);
+
+/// Rolling window duration for live lines/sec ingestion rate in `F8` Stats.
+const INGESTION_WINDOW: Duration = Duration::from_secs(5);
 
 /// Active modal dialog overlay, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +42,8 @@ pub enum ActiveModal {
     History,
     AdbCommand,
     Help,
+    Stats,
+    Presets,
 }
 
 /// Top-level TUI state structure, testable directly with `ratatui::backend::TestBackend`.
@@ -70,7 +79,10 @@ pub struct AppState {
     pub scroll_offset: usize,
     pub horizontal_scroll: usize,
     pub viewport_height: usize,
+    pub last_log_area: Cell<Rect>,
+    pub last_log_viewport_height: Cell<usize>,
     pub selected_ids: HashSet<u64>,
+    pub bookmarks: HashSet<u64>,
 
     // In-memory trim (Ctrl-T / Ctrl-Alt-T) & --package PID filter
     pub trim_after_id: Option<u64>,
@@ -95,9 +107,24 @@ pub struct AppState {
 
     // Preview & Help scrolling
     pub last_preview_mode: PreviewMode,
-    pub preview_scroll: usize,
+    /// Explicit preview scroll line offset; `None` means auto-center on the target line.
+    pub preview_scroll_offset: Option<usize>,
+    /// Actual scroll offset rendered in the most recent frame (used as baseline for Shift-Up/Down).
+    pub last_preview_scroll: Cell<usize>,
     pub help_scroll: usize,
     pub context_radius: usize,
+
+    // Phase 2 power features: theme, wrap, relative time, mouse, presets, stats, export
+    pub theme: ThemeName,
+    pub line_wrap: bool,
+    pub relative_time: bool,
+    pub mouse_enabled: bool,
+    pub export_format: ExportFormat,
+    pub presets: Vec<FilterPreset>,
+    pub presets_modal_index: usize,
+    pub stats_modal_index: usize,
+    pub stats_top_tags: Vec<TagStat>,
+    pub ingestion_samples: VecDeque<(Instant, usize)>,
 
     // Toast expiration
     pub toast_expires_at: Option<Instant>,
@@ -110,19 +137,17 @@ impl AppState {
         } else {
             PreviewMode::Instructions
         };
-        let parsed_query = if cli.query.is_empty() {
-            ParsedQuery::default()
-        } else {
-            parse_query(&cli.query)
-        };
-        let query_cursor = cli.query.chars().count();
         let last_preview_mode = if preview_mode == PreviewMode::Hidden {
             PreviewMode::Instructions
         } else {
             preview_mode
         };
 
-        Self {
+        // When --package is specified, start with Some(vec![]) (0 matches) until pidof resolves,
+        // never None (which would leak unrelated processes).
+        let package_pids = cli.package.as_ref().map(|_| Vec::new());
+
+        let mut state = Self {
             query: cli.query.clone(),
             stream_mode: StreamMode::Verbose,
             sort_mode: SortMode::Chronological,
@@ -135,8 +160,12 @@ impl AppState {
             store: LogStore::new(config.max_lines),
             should_quit: false,
 
-            query_cursor,
-            parsed_query,
+            query_cursor: cli.query.chars().count(),
+            parsed_query: if cli.query.is_empty() {
+                ParsedQuery::default()
+            } else {
+                parse_query(&cli.query)
+            },
             query_dirty_since: None,
             last_saved_query: cli.query.clone(),
             history_entries: Vec::new(),
@@ -151,12 +180,15 @@ impl AppState {
             scroll_offset: 0,
             horizontal_scroll: 0,
             viewport_height: 20,
+            last_log_area: Cell::new(Rect::default()),
+            last_log_viewport_height: Cell::new(20),
             selected_ids: HashSet::new(),
+            bookmarks: HashSet::new(),
 
             trim_after_id: None,
             trim_timestamp: None,
             package_name: cli.package.clone(),
-            package_pids: None,
+            package_pids,
 
             current_serial: cli.serial.clone(),
             current_device: None,
@@ -172,12 +204,68 @@ impl AppState {
             prev_stream_mode: StreamMode::Verbose,
 
             last_preview_mode,
-            preview_scroll: 0,
+            preview_scroll_offset: None,
+            last_preview_scroll: Cell::new(0),
             help_scroll: 0,
             context_radius: config.context_radius,
 
+            theme: config.theme,
+            line_wrap: config.line_wrap,
+            relative_time: config.relative_time,
+            mouse_enabled: config.mouse_enabled,
+            export_format: config.export_format,
+            presets: config.presets.clone(),
+            presets_modal_index: 0,
+            stats_modal_index: 0,
+            stats_top_tags: Vec::new(),
+            ingestion_samples: VecDeque::new(),
+
             toast_expires_at: None,
+        };
+
+        // Surface non-fatal config.toml warning if present
+        if let Some(ref warn) = config.config_warning {
+            state.set_toast(Toast::warning(warn.clone()), Duration::from_secs(6));
         }
+
+        // Apply --preset on startup if requested
+        if let Some(ref preset_name) = cli.preset {
+            if let Some(preset) = config.find_preset(preset_name).cloned() {
+                state.apply_preset(&preset);
+            } else {
+                state.set_toast(
+                    Toast::warning(format!("Unknown preset '{preset_name}'")),
+                    DEFAULT_TOAST_DURATION,
+                );
+            }
+        }
+
+        state
+    }
+
+    /// Returns the actual rendered log viewport height (falling back to `viewport_height`).
+    pub fn effective_viewport_height(&self) -> usize {
+        let rendered = self.last_log_viewport_height.get();
+        if rendered > 0 {
+            rendered
+        } else {
+            self.viewport_height.max(1)
+        }
+    }
+
+    /// Applies a [`FilterPreset`] (updating query and optional stream mode).
+    pub fn apply_preset(&mut self, preset: &FilterPreset) {
+        if let Some(ref stream_str) = preset.stream {
+            if let Some(mode) = StreamMode::from_config_str(stream_str) {
+                self.stream_mode = mode;
+                self.prev_stream_mode = mode;
+            }
+        }
+        self.set_query(preset.query.clone(), true);
+        self.set_toast(
+            Toast::info(format!("Applied preset '{}'", preset.name)),
+            DEFAULT_TOAST_DURATION,
+        );
     }
 
     /// Returns the currently active `LogStore` (ADB command output in F6 mode, else logcat).
@@ -303,7 +391,7 @@ impl AppState {
         }
     }
 
-    /// Returns all currently filtered raw lines (used by `Ctrl-E` export and `Ctrl-V` editor).
+    /// Returns all currently filtered raw lines (used by `Ctrl-V` editor).
     pub fn all_filtered_lines(&self) -> Vec<String> {
         let store = self.active_store();
         self.filtered
@@ -313,6 +401,20 @@ impl AppState {
                     .get_by_index(m.store_index)
                     .or_else(|| store.get_by_id(m.entry_id))
                     .map(|e| e.raw.clone())
+            })
+            .collect()
+    }
+
+    /// Returns all currently filtered `LogEntry` items (used by `Ctrl-E` / `Ctrl-Alt-E` export).
+    pub fn all_filtered_entries(&self) -> Vec<LogEntry> {
+        let store = self.active_store();
+        self.filtered
+            .iter()
+            .filter_map(|m| {
+                store
+                    .get_by_index(m.store_index)
+                    .or_else(|| store.get_by_id(m.entry_id))
+                    .cloned()
             })
             .collect()
     }
@@ -332,7 +434,7 @@ impl AppState {
         };
         if next != self.selected_index {
             self.selected_index = next;
-            self.preview_scroll = 0;
+            self.preview_scroll_offset = None;
             if next < max_idx {
                 self.scroll_lock = true;
             }
@@ -344,7 +446,7 @@ impl AppState {
     pub fn jump_to_entry_id(&mut self, entry_id: u64) -> bool {
         if let Some(pos) = self.filtered.iter().position(|m| m.entry_id == entry_id) {
             self.selected_index = pos;
-            self.preview_scroll = 0;
+            self.preview_scroll_offset = None;
             self.adjust_scroll();
             true
         } else {
@@ -352,9 +454,62 @@ impl AppState {
         }
     }
 
-    /// Ensures `selected_index` is visible inside `[scroll_offset, scroll_offset + viewport_height)`.
+    /// Jumps to the next (`forward == true`) or previous bookmarked entry in `self.filtered`.
+    pub fn jump_to_next_bookmark(&mut self, forward: bool) -> bool {
+        if self.filtered.is_empty() || self.bookmarks.is_empty() {
+            return false;
+        }
+        let len = self.filtered.len();
+        for step in 1..=len {
+            let idx = if forward {
+                (self.selected_index + step) % len
+            } else {
+                (self.selected_index + len - step) % len
+            };
+            if self.bookmarks.contains(&self.filtered[idx].entry_id) {
+                self.selected_index = idx;
+                self.scroll_lock = true;
+                self.preview_scroll_offset = None;
+                self.adjust_scroll();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Jumps to the next (`forward == true`) or previous `Error`/`Fatal` entry in `self.filtered`.
+    pub fn jump_to_next_error(&mut self, forward: bool) -> bool {
+        if self.filtered.is_empty() {
+            return false;
+        }
+        let len = self.filtered.len();
+        let store = self.active_store();
+        let found = (1..=len).find_map(|step| {
+            let idx = if forward {
+                (self.selected_index + step) % len
+            } else {
+                (self.selected_index + len - step) % len
+            };
+            let m = self.filtered[idx];
+            let entry = store
+                .get_by_index(m.store_index)
+                .or_else(|| store.get_by_id(m.entry_id))?;
+            matches!(entry.level, LogLevel::Error | LogLevel::Fatal).then_some(idx)
+        });
+        if let Some(idx) = found {
+            self.selected_index = idx;
+            self.scroll_lock = true;
+            self.preview_scroll_offset = None;
+            self.adjust_scroll();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensures `selected_index` is visible inside `[scroll_offset, scroll_offset + height)`.
     pub fn adjust_scroll(&mut self) {
-        let height = self.viewport_height.max(1);
+        let height = self.effective_viewport_height();
         if self.filtered.is_empty() {
             self.scroll_offset = 0;
             return;
@@ -368,6 +523,41 @@ impl AppState {
         if self.scroll_offset > max_offset {
             self.scroll_offset = max_offset;
         }
+    }
+
+    /// Records a batch of ingested lines for rolling lines/sec calculation in `F8` Stats.
+    pub fn record_ingested_lines(&mut self, count: usize, now: Instant) {
+        if count > 0 {
+            self.ingestion_samples.push_back((now, count));
+        }
+        while let Some(&(ts, _)) = self.ingestion_samples.front() {
+            if now.duration_since(ts) > INGESTION_WINDOW {
+                self.ingestion_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Computes rolling ingestion rate (lines/sec) over the recent window.
+    pub fn rolling_lines_per_sec(&self, now: Instant) -> f64 {
+        let total: usize = self
+            .ingestion_samples
+            .iter()
+            .filter(|&&(ts, _)| now.duration_since(ts) <= INGESTION_WINDOW)
+            .map(|&(_, c)| c)
+            .sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let oldest = self
+            .ingestion_samples
+            .iter()
+            .find(|&&(ts, _)| now.duration_since(ts) <= INGESTION_WINDOW)
+            .map(|&(ts, _)| ts)
+            .unwrap_or(now);
+        let secs = now.duration_since(oldest).as_secs_f64().max(1.0);
+        total as f64 / secs
     }
 
     /// Sets a transient toast notification with an expiration duration.

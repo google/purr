@@ -34,7 +34,9 @@ use crate::model::{AdbCommandResult, ConnectionState, DeviceInfo, LogEntry};
 
 pub use client::RealAdbClient;
 pub use mock::MockAdbClient;
-pub use parser::{parse_devices_output, parse_logcat_line, strip_ansi};
+pub use parser::{
+    parse_devices_output, parse_logcat_line, parse_logcat_lines, strip_ansi, LogcatLineParser,
+};
 pub use sanitize::{
     sanitize_filename_component, validate_logcat_timestamp, validate_package_name,
 };

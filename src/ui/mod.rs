@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Ratatui TUI application state, renderer, modals (device picker, history, ADB command mode,
-//! help overlay), ANSI-aware log rendering, inline toasts, and full purr v2.0.5 hotkey parity.
+//! help overlay, live stats, filter presets), ANSI-aware log rendering, search match highlighting,
+//! themes, inline toasts, and full purr v2.0.5 hotkey parity.
 //!
 //! Owned by the `ui` worker.
 
@@ -21,8 +22,10 @@ pub mod ansi;
 pub mod input;
 pub mod render;
 pub mod state;
+pub mod theme;
 
 use std::io::{self, Stdout, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,8 +47,8 @@ use crate::model::{
     AdbCommandResult, AppEvent, ConnectionState, DeviceInfo, DeviceState, LogEntry, Toast,
 };
 use crate::sysio::{
-    copy_to_clipboard, export_logs, open_in_editor, read_logs_from_file, read_logs_from_reader,
-    QueryHistory,
+    copy_to_clipboard, export_logs_with_format, open_in_editor_at_line, read_logs_from_file,
+    read_logs_from_reader, QueryHistory,
 };
 use crate::ui::input::{handle_key_event, handle_mouse_event, UiAction};
 use crate::ui::state::DEFAULT_TOAST_DURATION;
@@ -63,34 +66,51 @@ const CAT_FACTS: &[&str] = &[
     "Cat Fact #7: purr v3.0 is written in Rust — zero subshells, zero flicker, pure purrformance!",
 ];
 
-/// RAII guard that ensures raw mode and alternate screen are always restored on drop.
+/// RAII guard that ensures raw mode, alternate screen, and mouse capture are always restored.
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     active: bool,
+    mouse_enabled: bool,
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    fn enter(mouse_enabled: bool) -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(stdout, EnterAlternateScreen)?;
+        if mouse_enabled {
+            execute!(stdout, EnableMouseCapture)?;
+        }
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
         Ok(Self {
             terminal,
             active: true,
+            mouse_enabled,
         })
+    }
+
+    fn set_mouse_capture(&mut self, enabled: bool) -> Result<()> {
+        self.mouse_enabled = enabled;
+        if self.active {
+            if enabled {
+                execute!(self.terminal.backend_mut(), EnableMouseCapture)?;
+            } else {
+                execute!(self.terminal.backend_mut(), DisableMouseCapture)?;
+            }
+            self.terminal.backend_mut().flush()?;
+        }
+        Ok(())
     }
 
     fn suspend(&mut self) -> Result<()> {
         if self.active {
             disable_raw_mode()?;
-            execute!(
-                self.terminal.backend_mut(),
-                LeaveAlternateScreen,
-                DisableMouseCapture
-            )?;
+            if self.mouse_enabled {
+                execute!(self.terminal.backend_mut(), DisableMouseCapture)?;
+            }
+            execute!(self.terminal.backend_mut(), LeaveAlternateScreen)?;
             self.terminal.show_cursor()?;
             self.terminal.backend_mut().flush()?;
             self.active = false;
@@ -101,11 +121,10 @@ impl TerminalGuard {
     fn resume(&mut self) -> Result<()> {
         if !self.active {
             enable_raw_mode()?;
-            execute!(
-                self.terminal.backend_mut(),
-                EnterAlternateScreen,
-                EnableMouseCapture
-            )?;
+            execute!(self.terminal.backend_mut(), EnterAlternateScreen)?;
+            if self.mouse_enabled {
+                execute!(self.terminal.backend_mut(), EnableMouseCapture)?;
+            }
             self.terminal.clear()?;
             self.active = true;
         }
@@ -119,8 +138,8 @@ impl Drop for TerminalGuard {
             let _ = disable_raw_mode();
             let _ = execute!(
                 self.terminal.backend_mut(),
-                LeaveAlternateScreen,
-                DisableMouseCapture
+                DisableMouseCapture,
+                LeaveAlternateScreen
             );
             let _ = self.terminal.show_cursor();
             let _ = self.terminal.backend_mut().flush();
@@ -226,7 +245,13 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
             state.history_entries = h.entries().to_vec();
             Some(h)
         }
-        Err(_) => None,
+        Err(err) => {
+            state.set_toast(
+                Toast::warning(format!("History load failed: {err}")),
+                DEFAULT_TOAST_DURATION,
+            );
+            None
+        }
     };
 
     // Offline file or piped stdin mode
@@ -243,6 +268,7 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
             Ok(entries) => {
                 let count = entries.len();
                 state.store.push_batch(entries);
+                state.record_ingested_lines(count, Instant::now());
                 state.recompute_filter();
                 state.set_toast(
                     Toast::success(format!("Loaded {count} lines from {}", path.display())),
@@ -264,6 +290,7 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
             Ok(entries) => {
                 let count = entries.len();
                 state.store.push_batch(entries);
+                state.record_ingested_lines(count, Instant::now());
                 state.recompute_filter();
                 state.set_toast(
                     Toast::success(format!("Loaded {count} lines from stdin")),
@@ -279,49 +306,59 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
         }
     }
 
-    let mut term = TerminalGuard::enter()?;
+    let mut term = TerminalGuard::enter(state.mouse_enabled)?;
     let size = term.terminal.size()?;
     state.viewport_height = size.height.saturating_sub(5).max(1) as usize;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
 
-    // Spawn dedicated crossterm event reader thread so terminal input is never starved.
-    let input_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let input_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Dedicated crossterm event reader thread with pause/ack handshake (bug #5).
+    let input_stop = Arc::new(AtomicBool::new(false));
+    let input_paused = Arc::new(AtomicBool::new(false));
+    let input_acked = Arc::new(AtomicBool::new(false));
     {
         let tx_in = tx.clone();
         let stop_flag = Arc::clone(&input_stop);
         let pause_flag = Arc::clone(&input_paused);
+        let ack_flag = Arc::clone(&input_acked);
         std::thread::spawn(move || {
-            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                if pause_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(25));
+            while !stop_flag.load(Ordering::Relaxed) {
+                if pause_flag.load(Ordering::Acquire) {
+                    ack_flag.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                match event::poll(Duration::from_millis(25)) {
-                    Ok(true) => match event::read() {
-                        Ok(Event::Key(k)) => {
-                            if tx_in.send(AppEvent::Key(k)).is_err() {
-                                break;
-                            }
+                ack_flag.store(false, Ordering::Release);
+                match event::poll(Duration::from_millis(20)) {
+                    Ok(true) => {
+                        if pause_flag.load(Ordering::Acquire) {
+                            continue;
                         }
-                        Ok(Event::Mouse(m)) => {
-                            if tx_in.send(AppEvent::Mouse(m)).is_err() {
-                                break;
+                        match event::read() {
+                            Ok(Event::Key(k)) => {
+                                if tx_in.send(AppEvent::Key(k)).is_err() {
+                                    break;
+                                }
                             }
-                        }
-                        Ok(Event::Resize(w, h)) => {
-                            if tx_in.send(AppEvent::Resize(w, h)).is_err() {
-                                break;
+                            Ok(Event::Mouse(m)) => {
+                                if tx_in.send(AppEvent::Mouse(m)).is_err() {
+                                    break;
+                                }
                             }
+                            Ok(Event::Resize(w, h)) => {
+                                if tx_in.send(AppEvent::Resize(w, h)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
                         }
-                        Ok(_) => {}
-                        Err(_) => break,
-                    },
+                    }
                     Ok(false) => {}
                     Err(_) => break,
                 }
             }
+            ack_flag.store(true, Ordering::Release);
         });
     }
 
@@ -389,9 +426,11 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                                 &extra_adb_args,
                                 &cli.package,
                                 &mut active_stream,
+                                &mut pending_batches,
                                 &mut query_history,
                                 &mut term,
                                 &input_paused,
+                                &input_acked,
                                 &tx,
                             );
                         }
@@ -530,10 +569,12 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                         needs_redraw = true;
                     }
                     AppEvent::PackagePidsResolved { package, pids } => {
+                        // Bug #3: keep Some(vec![]) when pidof returns empty so 0 lines match
+                        // instead of falling back to None and leaking all processes.
                         if state.package_name.as_deref() == Some(package.as_str()) {
-                            let changed = state.package_pids.as_ref() != Some(&pids);
-                            if changed {
-                                state.package_pids = if pids.is_empty() { None } else { Some(pids) };
+                            let next = Some(pids);
+                            if state.package_pids != next {
+                                state.package_pids = next;
                                 state.filter_dirty = true;
                                 needs_redraw = true;
                             }
@@ -553,7 +594,9 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                 // Flush batched logcat lines (smooth 30-60fps rendering without starving input)
                 if !pending_batches.is_empty() {
                     let batch = std::mem::take(&mut pending_batches);
+                    let count = batch.len();
                     state.store.push_batch(batch);
+                    state.record_ingested_lines(count, now);
                     state.filter_dirty = true;
                     needs_redraw = true;
                 }
@@ -565,12 +608,20 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                         let q = state.query.trim().to_owned();
                         if !q.is_empty() && q != state.last_saved_query {
                             save_query_to_history(&mut query_history, &mut state, q);
+                            needs_redraw = true;
                         }
                     }
                 }
 
                 // Expire transient toasts
                 if state.expire_toast_if_needed(now) {
+                    needs_redraw = true;
+                }
+
+                // Refresh live stats modal periodically while open
+                if state.active_modal == ActiveModal::Stats {
+                    let stats = state.active_store().stats(15);
+                    state.stats_top_tags = stats.top_tags;
                     needs_redraw = true;
                 }
 
@@ -594,7 +645,10 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
         }
     }
 
-    input_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Bug #13: flush any pending debounced query to history on clean exit.
+    flush_pending_history(&mut query_history, &mut state);
+
+    input_stop.store(true, Ordering::Relaxed);
     if let Some(stream) = active_stream {
         stream.stop();
     }
@@ -611,9 +665,11 @@ fn execute_ui_action(
     extra_adb_args: &[String],
     package: &Option<String>,
     active_stream: &mut Option<ActiveStream>,
+    pending_batches: &mut Vec<LogEntry>,
     query_history: &mut Option<QueryHistory>,
     term: &mut TerminalGuard,
-    input_paused: &Arc<std::sync::atomic::AtomicBool>,
+    input_paused: &Arc<AtomicBool>,
+    input_acked: &Arc<AtomicBool>,
     tx: &mpsc::UnboundedSender<AppEvent>,
 ) {
     match action {
@@ -626,14 +682,21 @@ fn execute_ui_action(
             });
         }
         UiAction::SelectDevice(serial) => {
+            // Bug #1: clear pending_batches, reset package_pids, cursor, and scroll state cleanly.
             if let Some(old) = active_stream.take() {
                 old.stop();
             }
+            pending_batches.clear();
             state.store.clear();
             state.filtered.clear();
             state.selected_ids.clear();
+            state.bookmarks.clear();
+            state.selected_index = 0;
+            state.scroll_offset = 0;
             state.trim_after_id = None;
             state.trim_timestamp = None;
+            state.package_pids = package.as_ref().map(|_| Vec::new());
+            state.filter_dirty = true;
             state.connection = ConnectionState::Connected(serial.clone());
             *active_stream = start_device_stream(
                 adb,
@@ -681,7 +744,11 @@ fn execute_ui_action(
                 )));
                 return;
             };
-            let base_cmd = command.split_whitespace().next().unwrap_or(&command).to_owned();
+            let base_cmd = command
+                .split_whitespace()
+                .next()
+                .unwrap_or(&command)
+                .to_owned();
             let help_cmd = format!("{base_cmd} --help");
             let adb_clone = Arc::clone(adb);
             let tx_clone = tx.clone();
@@ -694,6 +761,8 @@ fn execute_ui_action(
             });
         }
         UiAction::ClearLogcat => {
+            // Bug #9: clear pending_batches too; only invoke adb logcat -c when connected.
+            pending_batches.clear();
             if let Some(serial) = state.current_serial.clone() {
                 let adb_clone = Arc::clone(adb);
                 let tx_clone = tx.clone();
@@ -720,12 +789,18 @@ fn execute_ui_action(
                 ),
             }
         }
-        UiAction::OpenInEditor(lines) => {
-            input_paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        UiAction::OpenInEditor { lines, line_number } => {
+            // Bug #5: synchronize with input reader thread before suspending raw mode.
+            input_paused.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while !input_acked.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let suspend_res = term.suspend();
-            let editor_res = suspend_res.and_then(|()| open_in_editor(&lines, &config.editor));
+            let editor_res = suspend_res
+                .and_then(|()| open_in_editor_at_line(&lines, &config.editor, line_number));
             let resume_res = term.resume();
-            input_paused.store(false, std::sync::atomic::Ordering::SeqCst);
+            input_paused.store(false, Ordering::Release);
 
             match (editor_res, resume_res) {
                 (Ok(()), Ok(())) => state.set_toast(
@@ -772,9 +847,10 @@ fn execute_ui_action(
                 let _ = tx_clone.send(AppEvent::BugreportFinished(res));
             });
         }
-        UiAction::ExportLogs(lines) => {
-            let count = lines.len();
-            match export_logs(&lines, &config.export_dir, "purr_logs") {
+        UiAction::ExportEntries { entries, format } => {
+            let count = entries.len();
+            let refs: Vec<&LogEntry> = entries.iter().collect();
+            match export_logs_with_format(&config.export_dir, &refs, "purr_logs", format) {
                 Ok(path) => state.set_toast(
                     Toast::success(format!("Exported {count} lines to {}", path.display())),
                     Duration::from_secs(6),
@@ -785,8 +861,26 @@ fn execute_ui_action(
                 ),
             }
         }
+        UiAction::SetMouseCapture(enabled) => {
+            if let Err(err) = term.set_mouse_capture(enabled) {
+                state.set_toast(
+                    Toast::error(format!("Mouse capture toggle failed: {err}")),
+                    DEFAULT_TOAST_DURATION,
+                );
+            }
+        }
         UiAction::SaveHistoryNow(query) => {
             save_query_to_history(query_history, state, query);
+        }
+    }
+}
+
+/// Flushes any pending debounced query to `QueryHistory` (called on clean exit — bug #13).
+pub fn flush_pending_history(query_history: &mut Option<QueryHistory>, state: &mut AppState) {
+    if state.query_dirty_since.take().is_some() {
+        let q = state.query.trim().to_owned();
+        if !q.is_empty() && q != state.last_saved_query {
+            save_query_to_history(query_history, state, q);
         }
     }
 }
@@ -799,7 +893,12 @@ fn save_query_to_history(
     state.last_saved_query = query.clone();
     if let Some(hist) = query_history.as_mut() {
         hist.push(query);
-        let _ = hist.save();
+        if let Err(err) = hist.save() {
+            state.set_toast(
+                Toast::warning(format!("History save failed: {err}")),
+                DEFAULT_TOAST_DURATION,
+            );
+        }
         state.history_entries = hist.entries().to_vec();
     } else {
         state.history_entries.retain(|q| q != &query);
@@ -811,11 +910,13 @@ fn save_query_to_history(
 mod tests {
     use super::*;
     use clap::Parser;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use tempfile::tempdir;
 
-    use crate::model::{LogLevel, PreviewMode, StreamMode};
+    use crate::model::{ExportFormat, LogLevel, PreviewMode, StreamMode, ThemeName};
+    use crate::ui::render::{format_time_delta, slice_query_window};
 
     fn make_state_with_sample_logs() -> AppState {
         let cli = CliArgs::parse_from(["purr"]);
@@ -945,6 +1046,21 @@ mod tests {
         assert!(help.contains("Query Syntax"));
         assert!(help.contains("tag:Name"));
 
+        // Phase 2 modals: Stats (F8) and Presets (Alt-P)
+        handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key_event(&mut state, key(KeyCode::F(8), KeyModifiers::NONE));
+        assert_eq!(state.active_modal, ActiveModal::Stats);
+        let stats_screen = render_to_string(&state, 100, 28);
+        assert!(stats_screen.contains("Live Stats & Noisy-Tag Inspector"));
+        assert!(stats_screen.contains("CrashHandler"));
+
+        handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key_event(&mut state, key(KeyCode::Char('p'), KeyModifiers::ALT));
+        assert_eq!(state.active_modal, ActiveModal::Presets);
+        let presets_screen = render_to_string(&state, 100, 28);
+        assert!(presets_screen.contains("Filter Presets"));
+        assert!(presets_screen.contains("crashes"));
+
         // Preview modes F9 & F10
         state.active_modal = ActiveModal::None;
         state.preview_mode = PreviewMode::CurrentStreamContext;
@@ -1001,7 +1117,6 @@ mod tests {
         handle_key_event(&mut state, key(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert!(state.scroll_lock);
 
-        // Esc closes modal first, then quits when no modal is open
         state.active_modal = ActiveModal::Help;
         handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(state.active_modal, ActiveModal::None);
@@ -1018,7 +1133,6 @@ mod tests {
         state.recompute_filter();
         let target_id = state.selected_entry_id().expect("should match NetworkMonitor");
 
-        // Ctrl-Alt-S adds tag:NetworkMonitor
         handle_key_event(
             &mut state,
             key(
@@ -1028,7 +1142,6 @@ mod tests {
         );
         assert!(state.query.contains("tag:NetworkMonitor"));
 
-        // Ctrl-Alt-D toggles !tag:NetworkMonitor
         handle_key_event(
             &mut state,
             key(
@@ -1038,7 +1151,6 @@ mod tests {
         );
         assert!(state.query.contains("!tag:NetworkMonitor"));
 
-        // Re-select target line and test Ctrl-F (Jump)
         state.set_query("NetworkMonitor".into(), false);
         state.recompute_filter();
         handle_key_event(&mut state, key(KeyCode::Char('f'), KeyModifiers::CONTROL));
@@ -1046,7 +1158,6 @@ mod tests {
         assert!(state.query.is_empty());
         assert_eq!(state.selected_entry_id(), Some(target_id));
 
-        // Ctrl-T trims to selected entry, Ctrl-Alt-T untrims
         handle_key_event(&mut state, key(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert_eq!(state.trim_after_id, Some(target_id));
         handle_key_event(
@@ -1058,7 +1169,6 @@ mod tests {
         );
         assert_eq!(state.trim_after_id, None);
 
-        // Tab toggles multi-select
         let before_id = state.selected_entry_id().unwrap();
         handle_key_event(&mut state, key(KeyCode::Tab, KeyModifiers::NONE));
         assert!(state.selected_ids.contains(&before_id));
@@ -1087,5 +1197,222 @@ mod tests {
                 command: "pm list packages".into()
             }]
         );
+    }
+
+    #[test]
+    fn bugfix_device_picker_refuses_offline_and_unauthorized() {
+        let mut state = make_state_with_sample_logs();
+        state.devices = vec![
+            DeviceInfo::new("dev-offline", DeviceState::Offline),
+            DeviceInfo::new("dev-unauth", DeviceState::Unauthorized),
+            DeviceInfo::new("dev-ready", DeviceState::Device),
+        ];
+        state.active_modal = ActiveModal::DevicePicker;
+        state.device_picker_index = 0;
+
+        let actions = handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert_eq!(state.active_modal, ActiveModal::DevicePicker);
+        assert!(state
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Cannot connect"));
+
+        handle_key_event(&mut state, key(KeyCode::Down, KeyModifiers::NONE));
+        let actions = handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(actions.is_empty());
+        assert_eq!(state.active_modal, ActiveModal::DevicePicker);
+
+        handle_key_event(&mut state, key(KeyCode::Down, KeyModifiers::NONE));
+        let actions = handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(actions, vec![UiAction::SelectDevice("dev-ready".into())]);
+        assert_eq!(state.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn bugfix_preview_scrolling_uses_option_offset() {
+        let mut state = make_state_with_sample_logs();
+        state.preview_mode = PreviewMode::VerboseContext;
+        assert_eq!(state.preview_scroll_offset, None);
+        let _ = render_to_string(&state, 120, 12);
+        let centered = state.last_preview_scroll.get();
+
+        handle_key_event(&mut state, key(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(state.preview_scroll_offset, Some(centered + 1));
+
+        handle_key_event(&mut state, key(KeyCode::Home, KeyModifiers::SHIFT));
+        assert_eq!(state.preview_scroll_offset, Some(0));
+
+        handle_key_event(&mut state, key(KeyCode::End, KeyModifiers::SHIFT));
+        assert_eq!(state.preview_scroll_offset, Some(usize::MAX / 2));
+    }
+
+    #[test]
+    fn bugfix_package_empty_pids_keeps_zero_matches_and_viewport_tracks_render() {
+        let cli = CliArgs::parse_from(["purr", "--package", "com.example.missing"]);
+        let config = AppConfig::from_env_and_cli(&cli);
+        let mut state = AppState::new(&cli, &config);
+        assert_eq!(state.package_pids, Some(Vec::new()));
+        state.store.push(LogEntry::new(
+            1,
+            Some("04-19 10:00:00.100".into()),
+            Some(9999),
+            Some(9999),
+            LogLevel::Info,
+            "Other".into(),
+            "should not leak".into(),
+            "raw".into(),
+        ));
+        state.recompute_filter();
+        assert!(state.filtered.is_empty());
+
+        // Narrow width (< 100) with preview open splits vertically; last_log_viewport_height must match
+        let _ = render_to_string(&state, 80, 20);
+        assert!(state.last_log_viewport_height.get() < 15);
+        assert_eq!(
+            state.effective_viewport_height(),
+            state.last_log_viewport_height.get()
+        );
+    }
+
+    #[test]
+    fn bugfix_offline_wipe_toasts_buffer_cleared_and_history_flushes_on_exit() {
+        let mut state = make_state_with_sample_logs();
+        state.current_serial = None;
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(
+            state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Buffer cleared")
+        );
+
+        let dir = tempdir().unwrap();
+        let hist_path = dir.path().join("history.txt");
+        let mut hist = Some(QueryHistory::load(&hist_path, 50).unwrap());
+        state.set_query("tag:FlushedOnExit".into(), true);
+        assert!(state.query_dirty_since.is_some());
+        flush_pending_history(&mut hist, &mut state);
+        assert!(state.query_dirty_since.is_none());
+        let reloaded = QueryHistory::load(&hist_path, 50).unwrap();
+        assert_eq!(reloaded.entries().first().map(String::as_str), Some("tag:FlushedOnExit"));
+    }
+
+    #[test]
+    fn bugfix_long_query_window_and_pinned_gutter_hscroll() {
+        let long_q = "a".repeat(60);
+        let (vis, col) = slice_query_window(&long_q, 60, 20);
+        assert!(vis.len() <= 20);
+        assert!(col <= 20);
+
+        let mut state = make_state_with_sample_logs();
+        state.horizontal_scroll = 12;
+        let screen = render_to_string(&state, 120, 20);
+        // Pinned gutter elements (timestamp, level badge, tag) remain visible despite horizontal_scroll
+        assert!(screen.contains("CrashHandler"));
+        assert!(screen.contains("04-19 10:00:04.500"));
+    }
+
+    #[test]
+    fn phase2_features_bookmarks_error_jump_wrap_delta_theme_mouse_stats_presets_export() {
+        let mut state = make_state_with_sample_logs();
+
+        // Alt-W line wrap
+        handle_key_event(&mut state, key(KeyCode::Char('w'), KeyModifiers::ALT));
+        assert!(state.line_wrap);
+        let wrapped = render_to_string(&state, 120, 20);
+        assert!(wrapped.contains("WRAP"));
+
+        // Alt-T relative time delta
+        handle_key_event(&mut state, key(KeyCode::Char('t'), KeyModifiers::ALT));
+        assert!(state.relative_time);
+        assert_eq!(format_time_delta(1500), "+1.5s");
+        assert_eq!(format_time_delta(12), "+12ms");
+        let delta_screen = render_to_string(&state, 120, 20);
+        assert!(delta_screen.contains("ΔT"));
+        assert!(delta_screen.contains("+1.1s"));
+
+        // Alt-C cycle theme
+        assert_eq!(state.theme, ThemeName::Dark);
+        handle_key_event(&mut state, key(KeyCode::Char('c'), KeyModifiers::ALT));
+        assert_eq!(state.theme, ThemeName::Light);
+
+        // Ctrl-B bookmark & Alt-[ / Alt-] navigation
+        state.selected_index = 1;
+        let bm_id = state.selected_entry_id().unwrap();
+        handle_key_event(&mut state, key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(state.bookmarks.contains(&bm_id));
+        state.selected_index = 4;
+        handle_key_event(&mut state, key(KeyCode::Char(']'), KeyModifiers::ALT));
+        assert_eq!(state.selected_entry_id(), Some(bm_id));
+
+        // Alt-E / Alt-Shift-E jump to next/prev Error/Fatal
+        state.selected_index = 0;
+        handle_key_event(&mut state, key(KeyCode::Char('e'), KeyModifiers::ALT));
+        assert_eq!(state.selected_entry().unwrap().level, LogLevel::Error);
+        let first_err = state.selected_index;
+        handle_key_event(&mut state, key(KeyCode::Char('e'), KeyModifiers::ALT));
+        assert_ne!(state.selected_index, first_err);
+
+        // Alt-M mouse toggle & click-to-select
+        state.mouse_enabled = false;
+        let actions = handle_key_event(&mut state, key(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert!(state.mouse_enabled);
+        assert_eq!(actions, vec![UiAction::SetMouseCapture(true)]);
+        let _ = render_to_string(&state, 120, 20);
+        let log_area = state.last_log_area.get();
+        handle_mouse_event(
+            &mut state,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: log_area.x + 2,
+                row: log_area.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.selected_index, state.scroll_offset + 1);
+
+        // F8 Stats modal -> Enter adds top tag to query
+        handle_key_event(&mut state, key(KeyCode::F(8), KeyModifiers::NONE));
+        assert_eq!(state.active_modal, ActiveModal::Stats);
+        handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert!(state.query.contains("tag:CrashHandler"));
+
+        // Alt-P Presets modal -> Enter applies first preset ("crashes")
+        handle_key_event(&mut state, key(KeyCode::Char('p'), KeyModifiers::ALT));
+        assert_eq!(state.active_modal, ActiveModal::Presets);
+        handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert_eq!(state.stream_mode, StreamMode::Error);
+
+        // Ctrl-\ (both Kitty `\` and standard Unix 0x1c -> crossterm Ctrl-4)
+        assert_eq!(
+            handle_key_event(&mut state, key(KeyCode::Char('\\'), KeyModifiers::CONTROL)),
+            vec![UiAction::CopyDeviceInfoAndBugreport]
+        );
+        assert_eq!(
+            handle_key_event(&mut state, key(KeyCode::Char('4'), KeyModifiers::CONTROL)),
+            vec![UiAction::CopyDeviceInfoAndBugreport]
+        );
+
+        // Ctrl-Alt-E exports as JSONL
+        state.stream_mode = StreamMode::Verbose;
+        state.set_query(String::new(), false);
+        state.recompute_filter();
+        let actions = handle_key_event(
+            &mut state,
+            key(
+                KeyCode::Char('e'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+        );
+        assert!(matches!(
+            actions.first(),
+            Some(UiAction::ExportEntries {
+                format: ExportFormat::Jsonl,
+                ..
+            })
+        ));
     }
 }

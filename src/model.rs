@@ -15,6 +15,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use clap::ValueEnum;
 use crossterm::event::{KeyEvent, MouseEvent};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +33,22 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    /// Total number of `LogLevel` variants (used to size `StoreStats::level_counts`).
+    pub const COUNT: usize = 7;
+
+    /// Stable array index into [`StoreStats::level_counts`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Unknown => 0,
+            Self::Verbose => 1,
+            Self::Debug => 2,
+            Self::Info => 3,
+            Self::Warning => 4,
+            Self::Error => 5,
+            Self::Fatal => 6,
+        }
+    }
+
     /// Parses a single-character Android logcat priority token (`V`, `D`, `I`, `W`, `E`, `F`, `A`).
     pub fn from_char(c: char) -> Self {
         match c.to_ascii_uppercase() {
@@ -122,6 +140,55 @@ pub fn compute_dedup_hash(level: LogLevel, tag: &str, message: &str) -> u64 {
     hash
 }
 
+/// Parses an Android logcat timestamp (`MM-DD HH:MM:SS.mmm` or `YYYY-MM-DD HH:MM:SS.mmm`)
+/// into milliseconds since Unix epoch (using a fixed leap-year reference `2024` when year is
+/// omitted so relative deltas across Feb 29 and month boundaries remain accurate).
+pub fn parse_timestamp_ms(ts: &str) -> Option<i64> {
+    let trimmed = ts.trim();
+    let (date_part, time_part) = trimmed.split_once(' ')?;
+    let time_part = time_part.trim_start();
+
+    let (year, month, day) = match date_part.len() {
+        5 => {
+            // MM-DD
+            let (m, d) = date_part.split_once('-')?;
+            (2024i32, m.parse::<u32>().ok()?, d.parse::<u32>().ok()?)
+        }
+        10 => {
+            // YYYY-MM-DD
+            let mut it = date_part.split('-');
+            let y = it.next()?.parse::<i32>().ok()?;
+            let m = it.next()?.parse::<u32>().ok()?;
+            let d = it.next()?.parse::<u32>().ok()?;
+            if it.next().is_some() {
+                return None;
+            }
+            (y, m, d)
+        }
+        _ => return None,
+    };
+
+    let (hms, frac) = time_part.split_once('.')?;
+    let mut hms_it = hms.split(':');
+    let hour = hms_it.next()?.parse::<u32>().ok()?;
+    let min = hms_it.next()?.parse::<u32>().ok()?;
+    let sec = hms_it.next()?.parse::<u32>().ok()?;
+    if hms_it.next().is_some() {
+        return None;
+    }
+
+    // Support 3-digit millis or 6-digit micros by normalizing to milliseconds.
+    let millis: u32 = match frac.len() {
+        3 => frac.parse().ok()?,
+        6 => frac[..3].parse().ok()?,
+        _ => return None,
+    };
+
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = NaiveTime::from_hms_milli_opt(hour, min, sec, millis)?;
+    Some(NaiveDateTime::new(date, time).and_utc().timestamp_millis())
+}
+
 /// A single parsed logcat (or ADB command output) line stored in `LogStore`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -129,6 +196,9 @@ pub struct LogEntry {
     pub id: u64,
     /// Logcat timestamp (e.g. `"04-19 14:23:01.123"`), if present.
     pub timestamp: Option<String>,
+    /// Pre-parsed millisecond timestamp for O(1) relative time-delta rendering (`Alt-T`).
+    #[serde(default)]
+    pub timestamp_ms: Option<i64>,
     /// Process ID, if present.
     pub pid: Option<u32>,
     /// Thread ID, if present.
@@ -143,10 +213,14 @@ pub struct LogEntry {
     pub raw: String,
     /// Precomputed hash of `(level, tag, message)` for O(1) Unique Mode.
     pub dedup_hash: u64,
+    /// `true` when this line is a multiline stack-trace / continuation frame inheriting its
+    /// parent entry's `(level, tag, pid, tid, timestamp)`.
+    #[serde(default)]
+    pub is_continuation: bool,
 }
 
 impl LogEntry {
-    /// Constructs a `LogEntry` and automatically computes `dedup_hash`.
+    /// Constructs a `LogEntry` and automatically computes `dedup_hash` and `timestamp_ms`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u64,
@@ -158,10 +232,12 @@ impl LogEntry {
         message: String,
         raw: String,
     ) -> Self {
+        let timestamp_ms = timestamp.as_deref().and_then(parse_timestamp_ms);
         let dedup_hash = compute_dedup_hash(level, &tag, &message);
         Self {
             id,
             timestamp,
+            timestamp_ms,
             pid,
             tid,
             level,
@@ -169,13 +245,130 @@ impl LogEntry {
             message,
             raw,
             dedup_hash,
+            is_continuation: false,
         }
     }
 
     /// Constructs an unstructured raw line entry (e.g., separator banners or ADB shell output).
     pub fn raw_line(id: u64, raw: String) -> Self {
         let message = raw.clone();
-        Self::new(id, None, None, None, LogLevel::Unknown, String::new(), message, raw)
+        Self::new(
+            id,
+            None,
+            None,
+            None,
+            LogLevel::Unknown,
+            String::new(),
+            message,
+            raw,
+        )
+    }
+
+    /// Constructs a continuation line (e.g., Java/Kotlin stack frame `\tat ...` or `Caused by:`)
+    /// inheriting structured metadata from `parent` so `F1`–`F3`, `tag:`, `pid:`, and `--package`
+    /// never drop stack traces.
+    pub fn continuation_from(id: u64, parent: &LogEntry, raw: String) -> Self {
+        let message = raw.clone();
+        let dedup_hash = compute_dedup_hash(parent.level, &parent.tag, &message);
+        Self {
+            id,
+            timestamp: parent.timestamp.clone(),
+            timestamp_ms: parent.timestamp_ms,
+            pid: parent.pid,
+            tid: parent.tid,
+            level: parent.level,
+            tag: parent.tag.clone(),
+            message,
+            raw,
+            dedup_hash,
+            is_continuation: true,
+        }
+    }
+}
+
+/// Frequency counter for a single log tag, used by the Live Stats & Noisy-Tag Inspector (`F8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagStat {
+    pub tag: String,
+    pub count: usize,
+}
+
+/// Real-time statistics snapshot produced by `LogStore::stats` for the `F8` Inspector modal.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub total: usize,
+    pub max_lines: usize,
+    /// Per-level counts indexed by [`LogLevel::index`].
+    pub level_counts: [usize; LogLevel::COUNT],
+    pub unique_templates: usize,
+    /// Top-N noisiest tags sorted by count descending, then tag ascending.
+    pub top_tags: Vec<TagStat>,
+}
+
+/// Built-in color theme names configurable via `config.toml` or `--theme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeName {
+    #[default]
+    Dark,
+    Light,
+    HighContrast,
+    Solarized,
+}
+
+impl ThemeName {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::HighContrast => "high-contrast",
+            Self::Solarized => "solarized",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::HighContrast,
+            Self::HighContrast => Self::Solarized,
+            Self::Solarized => Self::Dark,
+        }
+    }
+}
+
+impl fmt::Display for ThemeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A named reusable filter preset (built-in or defined in `~/.config/purr/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterPreset {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub query: String,
+    /// Optional stream mode name (`"error"`, `"warn"`, `"info"`, `"verbose"`).
+    #[serde(default)]
+    pub stream: Option<String>,
+}
+
+/// Output format for filtered log exports (`Ctrl-E` / `Ctrl-Alt-E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportFormat {
+    #[default]
+    Plain,
+    Jsonl,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Plain => "log",
+            Self::Jsonl => "jsonl",
+        }
     }
 }
 
@@ -281,6 +474,17 @@ impl StreamMode {
             Self::Info => "INFO",
             Self::Verbose => "VERBOSE",
             Self::AdbCommand => "ADB CMD",
+        }
+    }
+
+    /// Parses a stream mode name from config presets (case-insensitive).
+    pub fn from_config_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "e" | "err" | "error" => Some(Self::Error),
+            "w" | "warn" | "warning" => Some(Self::Warning),
+            "i" | "info" => Some(Self::Info),
+            "v" | "verbose" | "all" => Some(Self::Verbose),
+            _ => None,
         }
     }
 }
@@ -472,5 +676,41 @@ mod tests {
         assert!(LogLevel::Info.matches_stream(StreamMode::Info));
         assert!(!LogLevel::Debug.matches_stream(StreamMode::Info));
         assert!(LogLevel::Verbose.matches_stream(StreamMode::Verbose));
+    }
+
+    #[test]
+    fn parse_timestamp_ms_handles_short_and_year_formats() {
+        let t1 = parse_timestamp_ms("04-19 10:00:00.125").unwrap();
+        let t2 = parse_timestamp_ms("04-19 10:00:01.625").unwrap();
+        assert_eq!(t2 - t1, 1500);
+
+        let y1 = parse_timestamp_ms("2026-04-19 23:59:59.500").unwrap();
+        let y2 = parse_timestamp_ms("2026-04-20 00:00:00.750").unwrap();
+        assert_eq!(y2 - y1, 1250);
+
+        assert!(parse_timestamp_ms("not-a-timestamp").is_none());
+    }
+
+    #[test]
+    fn continuation_inherits_parent_metadata() {
+        let parent = LogEntry::new(
+            1,
+            Some("04-19 10:00:00.000".into()),
+            Some(4242),
+            Some(4243),
+            LogLevel::Error,
+            "AndroidRuntime".into(),
+            "java.lang.NullPointerException".into(),
+            "04-19 10:00:00.000  4242  4243 E AndroidRuntime: java.lang.NullPointerException"
+                .into(),
+        );
+        let cont = LogEntry::continuation_from(2, &parent, "\tat com.example.Main.run(Main.kt:12)".into());
+        assert!(cont.is_continuation);
+        assert_eq!(cont.level, LogLevel::Error);
+        assert_eq!(cont.tag, "AndroidRuntime");
+        assert_eq!(cont.pid, Some(4242));
+        assert_eq!(cont.tid, Some(4243));
+        assert_eq!(cont.timestamp_ms, parent.timestamp_ms);
+        assert!(cont.level.matches_stream(StreamMode::Error));
     }
 }

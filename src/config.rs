@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
+use serde::Deserialize;
 
-use crate::cli::CliArgs;
+use crate::cli::{CliArgs, DEFAULT_MAX_LINES};
+use crate::model::{ExportFormat, FilterPreset, ThemeName};
 
 /// Parsed editor command (executable + fixed arguments) resolved without shell `eval`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,15 +49,46 @@ pub enum ClipboardMode {
     Osc52Only,
 }
 
-/// Runtime application configuration derived from environment variables, XDG paths, and CLI args.
+/// Optional user configuration file schema (`~/.config/purr/config.toml` or `$PURR_CONFIG`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FileConfig {
+    pub theme: Option<ThemeName>,
+    pub max_lines: Option<usize>,
+    pub line_wrap: Option<bool>,
+    pub relative_time: Option<bool>,
+    pub mouse_enabled: Option<bool>,
+    pub export_format: Option<ExportFormat>,
+    pub context_radius: Option<usize>,
+    pub history_save_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub presets: Vec<FilterPreset>,
+}
+
+/// Runtime application configuration derived from `config.toml`, env vars, XDG paths, and CLI args.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Path to the persistent query history file (created with `0600` permissions on Unix).
     pub history_path: PathBuf,
+    /// Path to the optional TOML config file (`~/.config/purr/config.toml` or `$PURR_CONFIG`).
+    pub config_path: PathBuf,
     /// Editor command used for Ctrl-V (resolved from `$EDITOR_PURR`, `$EDITOR`, `$VISUAL`, or `vim`).
     pub editor: EditorSpec,
     /// Clipboard backend configuration (honors `$COPY_PROGRAM` and `$PURR_CLIPBOARD`).
     pub clipboard_mode: ClipboardMode,
+    /// Active UI color theme.
+    pub theme: ThemeName,
+    /// Whether long log lines wrap by default (`Alt-W` toggles at runtime).
+    pub line_wrap: bool,
+    /// Whether the relative time-delta column (`+12ms`) is shown by default (`Alt-T` toggles).
+    pub relative_time: bool,
+    /// Whether mouse capture is enabled by default (`Alt-M` toggles at runtime).
+    pub mouse_enabled: bool,
+    /// Default export format (`Ctrl-E`).
+    pub export_format: ExportFormat,
+    /// Built-in + user-configured filter presets (`Alt-P`).
+    pub presets: Vec<FilterPreset>,
+    /// Non-fatal diagnostic if `config.toml` existed but could not be read/parsed.
+    pub config_warning: Option<String>,
     /// Maximum number of entries retained in `LogStore`.
     pub max_lines: usize,
     /// Maximum number of entries retained in persistent query history.
@@ -69,19 +102,155 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Builds an `AppConfig` from the current process environment and parsed CLI arguments.
+    /// Builds an `AppConfig` from `config.toml`, the current process environment, and CLI args.
     pub fn from_env_and_cli(cli: &CliArgs) -> Self {
+        let config_path = resolve_config_path();
+        Self::from_config_file_and_cli(&config_path, cli)
+    }
+
+    /// Loads configuration from a specific `config_path` (testable without mutating global env).
+    pub fn from_config_file_and_cli(config_path: &Path, cli: &CliArgs) -> Self {
+        let (file_cfg, config_warning) = load_file_config(config_path);
+
+        let max_lines = if cli.max_lines != DEFAULT_MAX_LINES {
+            cli.max_lines
+        } else {
+            file_cfg.max_lines.unwrap_or(cli.max_lines)
+        }
+        .max(1);
+
+        let presets = merge_presets(default_presets(), file_cfg.presets);
+
         Self {
             history_path: resolve_history_path(),
+            config_path: config_path.to_path_buf(),
             editor: resolve_editor(),
             clipboard_mode: resolve_clipboard_mode(),
-            max_lines: cli.max_lines.max(1),
+            theme: cli.theme.or(file_cfg.theme).unwrap_or_default(),
+            line_wrap: file_cfg.line_wrap.unwrap_or(false),
+            relative_time: file_cfg.relative_time.unwrap_or(false),
+            mouse_enabled: file_cfg.mouse_enabled.unwrap_or(true),
+            export_format: cli
+                .export_format
+                .or(file_cfg.export_format)
+                .unwrap_or_default(),
+            presets,
+            config_warning,
+            max_lines,
             max_history_entries: 500,
-            history_save_delay_ms: 3_500,
-            context_radius: 200,
+            history_save_delay_ms: file_cfg.history_save_delay_ms.unwrap_or(3_500),
+            context_radius: file_cfg.context_radius.unwrap_or(200).max(1),
             export_dir: std::env::temp_dir(),
         }
     }
+
+    /// Finds a preset by name (case-insensitive).
+    pub fn find_preset(&self, name: &str) -> Option<&FilterPreset> {
+        self.presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Built-in Android debugging filter presets available out of the box via `Alt-P` / `--preset`.
+pub fn default_presets() -> Vec<FilterPreset> {
+    vec![
+        FilterPreset {
+            name: "crashes".to_owned(),
+            description: Some("Fatal exceptions, AndroidRuntime, and native tombstones".to_owned()),
+            query: "/FATAL EXCEPTION|AndroidRuntime|DEBUG\\s*:\\s*\\*\\*\\*\\s*\\*\\*\\*/i"
+                .to_owned(),
+            stream: Some("error".to_owned()),
+        },
+        FilterPreset {
+            name: "anr".to_owned(),
+            description: Some("Application Not Responding diagnostics".to_owned()),
+            query: "/ANR in|Input dispatching timed out|Application Not Responding/i".to_owned(),
+            stream: Some("warn".to_owned()),
+        },
+        FilterPreset {
+            name: "gc".to_owned(),
+            description: Some("ART garbage collection and heap pauses".to_owned()),
+            query: "/GC\\s+(freed|paused)|Background concurrent copying GC|AllocSpace/i".to_owned(),
+            stream: Some("info".to_owned()),
+        },
+        FilterPreset {
+            name: "oom".to_owned(),
+            description: Some("OutOfMemoryError and lowmemorykiller events".to_owned()),
+            query: "/OutOfMemoryError|lowmemorykiller|lmkd/i".to_owned(),
+            stream: Some("warn".to_owned()),
+        },
+        FilterPreset {
+            name: "strictmode".to_owned(),
+            description: Some("StrictMode disk/network policy violations".to_owned()),
+            query: "tag:StrictMode".to_owned(),
+            stream: Some("verbose".to_owned()),
+        },
+    ]
+}
+
+fn merge_presets(
+    mut builtins: Vec<FilterPreset>,
+    user_presets: Vec<FilterPreset>,
+) -> Vec<FilterPreset> {
+    for preset in user_presets {
+        if let Some(existing) = builtins
+            .iter_mut()
+            .find(|b| b.name.eq_ignore_ascii_case(&preset.name))
+        {
+            *existing = preset;
+        } else {
+            builtins.push(preset);
+        }
+    }
+    builtins
+}
+
+/// Loads `FileConfig` from `path` if it exists; returns default + non-fatal warning on errors.
+pub fn load_file_config(path: &Path) -> (FileConfig, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => match toml::from_str::<FileConfig>(&contents) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (
+                FileConfig::default(),
+                Some(format!("Invalid config {}: {}", path.display(), err)),
+            ),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (FileConfig::default(), None),
+        Err(err) => (
+            FileConfig::default(),
+            Some(format!("Failed to read {}: {}", path.display(), err)),
+        ),
+    }
+}
+
+/// Resolves the path to `purr`'s TOML config file.
+///
+/// Honors `$PURR_CONFIG`, then `$XDG_CONFIG_HOME/purr/config.toml` / `$HOME/.config/purr/config.toml`,
+/// falling back to `ProjectDirs::from("com", "google", "purr")`.
+pub fn resolve_config_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("PURR_CONFIG") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("purr").join("config.toml");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("purr")
+            .join("config.toml");
+    }
+    if let Some(proj) = ProjectDirs::from("com", "google", "purr") {
+        return proj.config_dir().join("config.toml");
+    }
+    std::env::temp_dir().join("purr_config.toml")
 }
 
 /// Resolves the XDG-compliant path for `purr` query history.
@@ -145,6 +314,8 @@ pub fn resolve_clipboard_mode() -> ClipboardMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+    use tempfile::tempdir;
 
     #[test]
     fn editor_spec_splits_without_shell() {
@@ -158,5 +329,59 @@ mod tests {
     fn history_path_ends_with_history_txt() {
         let path = resolve_history_path();
         assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("history.txt"));
+    }
+
+    #[test]
+    fn loads_toml_config_and_merges_presets() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+theme = "solarized"
+max_lines = 250000
+line_wrap = true
+relative_time = true
+mouse_enabled = false
+export_format = "jsonl"
+
+[[presets]]
+name = "crashes"
+description = "Custom crash filter"
+query = "tag:MyCrash"
+stream = "error"
+
+[[presets]]
+name = "network"
+description = "HTTP calls"
+query = "tag:OkHttp"
+"#,
+        )
+        .unwrap();
+
+        let cli = CliArgs::parse_from(["purr"]);
+        let cfg = AppConfig::from_config_file_and_cli(&cfg_path, &cli);
+        assert!(cfg.config_warning.is_none());
+        assert_eq!(cfg.theme, ThemeName::Solarized);
+        assert_eq!(cfg.max_lines, 250_000);
+        assert!(cfg.line_wrap);
+        assert!(cfg.relative_time);
+        assert!(!cfg.mouse_enabled);
+        assert_eq!(cfg.export_format, ExportFormat::Jsonl);
+        assert_eq!(cfg.find_preset("crashes").unwrap().query, "tag:MyCrash");
+        assert_eq!(cfg.find_preset("network").unwrap().query, "tag:OkHttp");
+        assert!(cfg.find_preset("anr").is_some());
+    }
+
+    #[test]
+    fn invalid_toml_produces_non_fatal_warning() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "theme = [broken").unwrap();
+
+        let cli = CliArgs::parse_from(["purr"]);
+        let cfg = AppConfig::from_config_file_and_cli(&cfg_path, &cli);
+        assert!(cfg.config_warning.is_some());
+        assert_eq!(cfg.theme, ThemeName::Dark);
     }
 }

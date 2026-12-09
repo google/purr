@@ -84,6 +84,79 @@ pub fn strip_ansi(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Stateful line parser for Android `logcat -v threadtime` / `-v year,threadtime` streams
+/// with multiline stack-trace / continuation awareness.
+///
+/// When a non-empty, non-banner line does not match the threadtime header format and a
+/// previously parsed parent entry exists, it is emitted via [`LogEntry::continuation_from`]
+/// so stack frames (`\tat ...`, `Caused by: ...`, `... N more`) inherit the parent's
+/// `(level, tag, pid, tid, timestamp)` and are never dropped by `F1`–`F3`, `tag:`, `pid:`,
+/// or `--package` filters. Logcat banners (`--------- ...`) reset the parent context.
+#[derive(Debug, Default, Clone)]
+pub struct LogcatLineParser {
+    last_parent: Option<LogEntry>,
+}
+
+impl LogcatLineParser {
+    /// Creates a fresh stateful logcat line parser with no parent context.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets any tracked parent entry (e.g., on stream reconnect or buffer clear).
+    pub fn reset(&mut self) {
+        self.last_parent = None;
+    }
+
+    /// Parses a single line, attaching non-empty, non-banner continuation lines to the
+    /// most recent structured parent entry.
+    pub fn parse_line(&mut self, raw: &str, id: u64) -> LogEntry {
+        let clean = strip_ansi(raw);
+        let clean_str = clean.as_ref();
+
+        if let Some(parsed) = parse_threadtime_clean(clean_str) {
+            let entry = LogEntry::new(
+                id,
+                Some(parsed.timestamp),
+                Some(parsed.pid),
+                Some(parsed.tid),
+                parsed.level,
+                parsed.tag,
+                parsed.message,
+                raw.to_owned(),
+            );
+            self.last_parent = Some(entry.clone());
+            return entry;
+        }
+
+        if clean_str.starts_with("--------- ") {
+            self.last_parent = None;
+            return LogEntry::raw_line(id, raw.to_owned());
+        }
+
+        if clean_str.trim().is_empty() {
+            return LogEntry::raw_line(id, raw.to_owned());
+        }
+
+        if let Some(ref parent) = self.last_parent {
+            return LogEntry::continuation_from(id, parent, raw.to_owned());
+        }
+
+        LogEntry::raw_line(id, raw.to_owned())
+    }
+}
+
+/// Parses a sequence of logcat lines with multiline stack-trace awareness, assigning
+/// 1-based monotonic IDs.
+pub fn parse_logcat_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<LogEntry> {
+    let mut parser = LogcatLineParser::new();
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, raw)| parser.parse_line(raw, (idx as u64) + 1))
+        .collect()
+}
+
 /// Parses a single Android `logcat -v threadtime` (or `-v year,threadtime`) line into a [`LogEntry`].
 ///
 /// Strips ANSI escape codes when extracting structured fields while preserving `raw` verbatim.
@@ -437,5 +510,85 @@ JKL012                 bootloader
 
         assert_eq!(parse_pidof_output("1234 5678\n"), vec![1234, 5678]);
         assert_eq!(parse_pidof_output(""), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn stateful_parser_inherits_parent_for_multiline_stack_traces() {
+        use crate::model::StreamMode;
+
+        let lines = [
+            "--------- beginning of crash",
+            "orphan line before any parent",
+            "01-15 12:34:56.789  4321  4322 E AndroidRuntime: FATAL EXCEPTION: main",
+            "\tat com.example.App.onCreate(App.java:42)",
+            "Caused by: java.lang.NullPointerException: boom",
+            "\t... 12 more",
+            "",
+            "--------- beginning of main",
+            "post-banner orphan line",
+            "01-15 12:34:57.001  5555  5556 I MyTag   : normal line",
+        ];
+
+        let entries = parse_logcat_lines(lines);
+        assert_eq!(entries.len(), lines.len());
+
+        // Banner resets parent; orphan before any parent stays raw_line.
+        assert_eq!(entries[0].level, LogLevel::Unknown);
+        assert!(!entries[0].is_continuation);
+        assert_eq!(entries[1].level, LogLevel::Unknown);
+        assert!(!entries[1].is_continuation);
+
+        // Structured parent entry.
+        assert_eq!(entries[2].level, LogLevel::Error);
+        assert_eq!(entries[2].tag, "AndroidRuntime");
+        assert_eq!(entries[2].pid, Some(4321));
+        assert_eq!(entries[2].tid, Some(4322));
+        assert!(!entries[2].is_continuation);
+
+        // Stack-trace continuations inherit parent metadata and match F1 (Error) stream!
+        for idx in [3, 4, 5] {
+            let e = &entries[idx];
+            assert!(e.is_continuation, "entry {idx} should be continuation");
+            assert_eq!(e.level, LogLevel::Error);
+            assert!(e.level.matches_stream(StreamMode::Error));
+            assert_eq!(e.tag, "AndroidRuntime");
+            assert_eq!(e.pid, Some(4321));
+            assert_eq!(e.tid, Some(4322));
+            assert_eq!(e.timestamp.as_deref(), Some("01-15 12:34:56.789"));
+            assert_eq!(e.timestamp_ms, entries[2].timestamp_ms);
+            assert_eq!(e.raw, lines[idx]);
+        }
+
+        // Empty line is NOT a continuation.
+        assert_eq!(entries[6].level, LogLevel::Unknown);
+        assert!(!entries[6].is_continuation);
+
+        // Banner resets parent, so the line right after it is NOT a continuation.
+        assert_eq!(entries[7].level, LogLevel::Unknown);
+        assert!(!entries[7].is_continuation);
+        assert_eq!(entries[8].level, LogLevel::Unknown);
+        assert!(!entries[8].is_continuation);
+        assert_eq!(entries[8].pid, None);
+
+        // Subsequent structured entry parses normally.
+        assert_eq!(entries[9].level, LogLevel::Info);
+        assert_eq!(entries[9].tag, "MyTag");
+        assert!(!entries[9].is_continuation);
+    }
+
+    #[test]
+    fn stateful_parser_reset_clears_parent() {
+        let mut parser = LogcatLineParser::new();
+        let parent = parser.parse_line("01-15 12:34:56.789  100  200 E Tag: err", 1);
+        assert_eq!(parent.level, LogLevel::Error);
+
+        let cont = parser.parse_line("\tat Foo.bar(Foo.java:1)", 2);
+        assert!(cont.is_continuation);
+        assert_eq!(cont.level, LogLevel::Error);
+
+        parser.reset();
+        let after_reset = parser.parse_line("\tat Foo.bar(Foo.java:2)", 3);
+        assert!(!after_reset.is_continuation);
+        assert_eq!(after_reset.level, LogLevel::Unknown);
     }
 }

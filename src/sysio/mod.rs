@@ -14,7 +14,8 @@
 
 //! System I/O utilities: native & OSC-52 clipboard (with tmux/screen DCS wrapping),
 //! safe external editor launch (no shell `eval`), secure 0600 XDG query history,
-//! filtered log export, and offline file/stdin log readers.
+//! filtered log export (`Plain` and `Jsonl`), and offline file / `.gz` / `bugreport-*.zip` /
+//! stdin log readers.
 //!
 //! Owned by the `sysio` worker.
 
@@ -27,5 +28,8 @@ pub use clipboard::{
     copy_to_clipboard, format_osc52, format_osc52_checked, MAX_OSC52_SEQUENCE_BYTES,
 };
 pub use editor::{open_in_editor, open_in_editor_at_line};
-pub use export::{export_logs, export_logs_to_path, read_logs_from_file, read_logs_from_reader};
+pub use export::{
+    export_logs, export_logs_to_path, export_logs_to_path_with_format, export_logs_with_format,
+    read_logs_from_file, read_logs_from_reader, MAX_DECOMPRESSED_BYTES,
+};
 pub use history::QueryHistory;

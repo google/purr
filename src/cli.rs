@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+use crate::model::{ExportFormat, ThemeName};
+
 pub const DEFAULT_MAX_LINES: usize = 500_000;
 
 /// Fast, single-binary terminal UI for viewing and searching Android logcat.
@@ -52,7 +54,7 @@ pub struct CliArgs {
     #[arg(short = 's', long = "serial", env = "ANDROID_SERIAL")]
     pub serial: Option<String>,
 
-    /// Read logs from an offline logcat file instead of connecting to `adb`.
+    /// Read logs from an offline logcat file (`.log`, `.txt`, `.gz`, or Android `bugreport-*.zip`).
     #[arg(short = 'f', long = "file")]
     pub file: Option<PathBuf>,
 
@@ -63,6 +65,18 @@ pub struct CliArgs {
     /// Maximum number of log lines retained in the in-memory ring buffer.
     #[arg(long = "max-lines", default_value_t = DEFAULT_MAX_LINES)]
     pub max_lines: usize,
+
+    /// Color theme override (`dark`, `light`, `high-contrast`, `solarized`).
+    #[arg(long = "theme", value_enum)]
+    pub theme: Option<ThemeName>,
+
+    /// Apply a named filter preset on startup (built-in or from `config.toml`).
+    #[arg(long = "preset")]
+    pub preset: Option<String>,
+
+    /// Default export format for `Ctrl-E` (`plain` or `jsonl`).
+    #[arg(long = "export-format", value_enum)]
+    pub export_format: Option<ExportFormat>,
 
     /// Print purr version and exit.
     #[arg(short = 'v', long = "version", default_value_t = false)]
