@@ -53,3 +53,7 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Run headless PTY E2E tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 tests/e2e_pty.py

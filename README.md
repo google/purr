@@ -29,12 +29,15 @@ https://github.com/google/purr/assets/126256142/fb41ec9d-f5a7-43be-98be-9d04ed7b
 
 - **Single static binary, zero runtime dependencies beyond `adb`**: No more `zsh`, `fzf`, `perl`, or external `osc52` helper scripts.
 - **Cross-platform**: Runs natively on Linux, macOS, and Windows.
-- **SIMD fuzzy + structured search**: Powered by `nucleo-matcher`, with structured filters (`tag:`, `pid:`, `level:`, `'exact`, `"phrase"`, `!negation`, `/regex/`).
+- **SIMD fuzzy + structured search with match highlighting**: Powered by `nucleo-matcher`, with structured filters (`tag:`, `pid:`, `tid:`, `level:`, `'exact`, `"phrase"`, `!negation`, `/regex/i`) and live inline match highlighting.
+- **Multiline stack-trace awareness**: Continuation lines (Java/Kotlin exceptions, `at ...`, `Caused by:`) stay grouped with their parent entry so filtering and jumping never lose stack context.
 - **$O(1)$ Unique Mode (`Ctrl-U`)**: Instant in-memory log deduplication with repeat counts (fixes Issue #10).
+- **Live Stats & Noisy-Tag Inspector (`F8`)**: Real-time level counts, ingestion rate, ring-buffer usage, and Top-N tags with one-key include/exclude filtering.
+- **Bookmarks, Error Jump & Relative Time Deltas**: Bookmark key lines (`Ctrl-B`), jump across errors (`Alt-E`), toggle `+12ms` inter-line deltas (`Alt-T`), and soft-wrap long lines (`Alt-W`).
+- **Themes, Presets & TOML Config**: Built-in themes (`dark`, `light`, `high-contrast`, `solarized`), built-in Android debugging presets (`crashes`, `anr`, `gc`, `oom`, `strictmode`), and `~/.config/purr/config.toml`.
+- **Offline files, `.gz`, Android `bugreport-*.zip` & piped stdin**: Inspect plain logs, gzipped logs, or full Android bugreport zips with `purr -f`, or pipe streams via `adb logcat | purr`.
 - **Built-in clipboard & OSC-52**: Auto-detects `pbcopy`, `wl-copy`, `xclip`, and `xsel`, with built-in OSC-52 fallback (including `tmux`/`screen` DCS wrapping).
-- **Offline files & piped stdin**: Inspect saved logs with `purr -f logcat.txt` or pipe streams directly via `adb logcat | purr`.
-- **App package filtering**: Scope live logs to a specific Android package with `--package com.example.app`.
-- **Filtered log export (`Ctrl-E`)**: Save the current filtered view to a file in one keystroke.
+- **App package filtering & log export**: Scope live logs with `--package com.example.app`, and export filtered views as plain text (`Ctrl-E`) or JSONL (`Ctrl-Alt-E`).
 
 ## Installation
 
@@ -91,14 +94,17 @@ purr
 # Target a specific device serial
 purr -s emulator-5554
 
-# Start with an initial query
+# Start with an initial query or built-in preset
 purr -q "tag:ActivityManager !noisy"
+purr --preset crashes
 
 # Filter live logs to a specific Android package
 purr --package com.example.app
 
-# Inspect an offline logcat file
+# Inspect an offline logcat file, gzip archive, or Android bugreport zip
 purr -f logcat.txt
+purr -f logcat.txt.gz
+purr -f bugreport-pixel-2026-01-01.zip
 
 # Pipe logs from stdin
 adb logcat -d | purr
@@ -113,50 +119,90 @@ adb logcat -d | purr
 | `-a, --adb-args <ADB_ARGS>` | — | — | Extra arguments passed to `adb logcat` (space-delimited or repeatable) |
 | `-A, --adb-path <ADB_PATH>` | `PURR_ADB_PATH` | `adb` | Path to the `adb` binary (useful for custom SDKs or mock `adb` in tests) |
 | `-s, --serial <SERIAL>` | `ANDROID_SERIAL` | — | Target Android device serial |
-| `-f, --file <FILE>` | — | — | Read logs from an offline logcat file instead of connecting to `adb` |
+| `-f, --file <FILE>` | — | — | Read logs from an offline logcat file (`.log`, `.txt`, `.gz`, or Android `bugreport-*.zip`) |
 | `--package <PACKAGE>` | — | — | Filter logs to a specific Android package name (resolves PIDs via `pidof`) |
 | `--max-lines <MAX_LINES>` | — | `500000` | Maximum number of log lines retained in the in-memory ring buffer |
+| `--theme <THEME>` | — | `dark` | Color theme override (`dark`, `light`, `high-contrast`, `solarized`) |
+| `--preset <PRESET>` | — | — | Apply a named filter preset on startup (built-in or from `config.toml`) |
+| `--export-format <FORMAT>` | — | `plain` | Default export format for `Ctrl-E` (`plain` or `jsonl`) |
 | `-v, --version` | — | `false` | Print `purr` version and exit |
 | `-V, --version-verbose` | — | `false` | Print verbose version info (`purr`, OS/arch, `adb`) and exit |
 | `-h, --help` | — | — | Print help information and exit |
 
+## Configuration (`config.toml`)
+
+`purr` optionally reads defaults and custom filter presets from `~/.config/purr/config.toml` (or `$XDG_CONFIG_HOME/purr/config.toml`, or an explicit path via `$PURR_CONFIG`). CLI flags override values from `config.toml`.
+
+```toml
+# UI theme: "dark" | "light" | "high-contrast" | "solarized"
+theme = "dark"
+
+# Ring-buffer capacity and view defaults
+max_lines = 500000
+line_wrap = false
+relative_time = false
+mouse_enabled = false
+export_format = "plain" # "plain" | "jsonl"
+
+# Custom filter presets (merged with built-ins: crashes, anr, gc, oom, strictmode)
+[[presets]]
+name = "network"
+description = "OkHttp and Cronet requests"
+query = "/OkHttp|Cronet/i"
+stream = "info"
+
+[[presets]]
+name = "crashes"
+description = "Override built-in crashes preset"
+query = "/FATAL EXCEPTION|AndroidRuntime/i"
+stream = "error"
+```
+
 ## Search Query Syntax
 
-Multiple space-separated terms are combined with logical **AND**:
+Multiple space-separated terms are combined with logical **AND**, and matching spans are highlighted directly in the log viewport:
 
 | Syntax | Example | Behavior |
 | --- | --- | --- |
 | Fuzzy term | `actmgr` | SIMD fuzzy match (`nucleo-matcher`) across log line |
-| Exact substring | `'NullPointer` or `"failed to bind"` | Case-sensitive/literal substring match |
-| Tag filter | `tag:ActivityManager` | Match entries by log tag |
-| PID filter | `pid:1234` | Match entries by process ID |
-| Level filter | `level:E` or `level:warn` | Match entries by log severity (`V`/`D`/`I`/`W`/`E`/`F`) |
-| Regex | `/timeout\|refused/` | Regular expression match |
+| Exact substring | `'NullPointer` or `"failed to bind"` | Literal substring match |
+| Tag filter | `tag:ActivityManager` | Match entries by log tag (supports `tag:"My Tag"`) |
+| PID / TID filter | `pid:1234`, `tid:5678` | Match entries by process ID or thread ID |
+| Level filter | `level:E`, `level:warn`, `>=W` | Match entries by log severity (`V`/`D`/`I`/`W`/`E`/`F`) |
+| Regex | `/timeout\|refused/i` | Regular expression match (optional `i`/`m`/`s` flags) |
 | Negation | `!noisy`, `!tag:SurfaceFlinger` | Exclude entries matching the clause |
 
 ## Hotkeys
 
-### General
+### General & Modals
 
 | Key | Action |
 | --- | --- |
 | `Esc` / `Ctrl-C` | Close active modal, or exit `purr` cleanly |
 | `F1` / `F2` / `F3` / `F4` | Switch stream level: Error / Warning / Info / Verbose |
+| `Alt-D` | Toggle `level:debug` filter in the query |
 | `F5` | Open device serial picker (`Enter` selects device) |
-| `F6` | Open ADB shell command mode (`Enter` runs command on device; output is searchable) |
+| `F6` | Open ADB shell command mode (`Enter` runs command on device; `Ctrl-H` fetches `--help`) |
+| `F7` / `?` | Show keybindings & query syntax help (`?` opens full help modal when query is empty) |
+| `F8` | Open Live Stats & Noisy-Tag Inspector (`Enter` adds `tag:<name>`, `!`/`d` excludes `!tag:<name>`) |
+| `Alt-P` | Open Filter Presets picker (`Enter` applies preset query & stream) |
 
-### Preview Window
+### Preview Window & Display
 
 | Key | Action |
 | --- | --- |
 | `Ctrl-P` | Toggle preview pane on/off |
-| `F7` | Show instruction / hotkey preview |
 | `F9` | Show surrounding context in the current stream level |
 | `F10` | Show surrounding context in the full verbose stream |
 | `Shift-Up` / `Shift-Down` | Scroll preview pane up/down by one line |
-| `Home` / `End` | Scroll preview pane up/down by one page |
+| `Shift-PageUp` / `Shift-PageDown` | Scroll preview pane up/down by 10 lines (`Shift-Home` / `Shift-End` jump to top/bottom) |
+| `Shift-Left` / `Shift-Right` | Scroll long log messages horizontally (gutter & tag stay pinned) |
+| `Alt-W` | Toggle soft line wrap for long log lines |
+| `Alt-T` | Toggle relative time-delta column (`+12ms`, `+1.4s`) |
+| `Alt-C` | Cycle color theme (`dark` → `light` → `high-contrast` → `solarized`) |
+| `Alt-M` | Toggle mouse capture (scroll & click-to-select vs native terminal text selection) |
 
-### Navigation, Sorting & Deduplication
+### Navigation, Bookmarks, Sorting & Deduplication
 
 | Key | Action |
 | --- | --- |
@@ -164,6 +210,9 @@ Multiple space-separated terms are combined with logical **AND**:
 | `Ctrl-F` | Jump to selected line (enables scroll lock and clears query) |
 | `Ctrl-J` | Toggle sort order between Chronological (default) and Relevance |
 | `Ctrl-U` | Toggle $O(1)$ Unique Mode (deduplicates repeated messages with repeat counts) |
+| `Ctrl-B` | Toggle bookmark on the current log entry |
+| `Alt-]` / `Alt-[` | Jump to next / previous bookmarked entry |
+| `Alt-E` / `Alt-Shift-E` | Jump to next / previous `Error` or `Fatal` entry |
 
 ### Query Shortcuts & History
 
@@ -191,7 +240,8 @@ Multiple space-separated terms are combined with logical **AND**:
 | `Tab` | Toggle multi-select on the current line |
 | `Ctrl-Y` | Copy selected line(s) (or current line) to the clipboard |
 | `Ctrl-V` | Open selected line(s) (or current line + context) in your text editor |
-| `Ctrl-E` | Export currently filtered logs to a file |
+| `Ctrl-E` | Export currently filtered logs (uses `--export-format` / `config.toml`, default plain text) |
+| `Ctrl-Alt-E` | Export currently filtered logs as JSONL (`.jsonl`) |
 | `Ctrl-\` | Copy device info markdown summary and capture a background `adb bugreport` |
 
 ## Environment Variables
@@ -200,6 +250,7 @@ Multiple space-separated terms are combined with logical **AND**:
 | --- | --- |
 | `ANDROID_SERIAL` | Default target Android device serial (overridden by `-s/--serial`) |
 | `PURR_ADB_PATH` | Path to the `adb` binary (overridden by `-A/--adb-path`) |
+| `PURR_CONFIG` | Explicit path to `config.toml` (overrides `~/.config/purr/config.toml`) |
 | `EDITOR_PURR`, `EDITOR`, `VISUAL` | Editor command for `Ctrl-V`, checked in that order (default: `vim`). Parsed directly without shell `eval`. |
 | `COPY_PROGRAM` | Custom clipboard command (or `osc52` to force OSC-52). Parsed directly without shell `eval`. |
 | `PURR_CLIPBOARD` | Set to `osc52` to always emit OSC-52 escape sequences directly to the terminal |
