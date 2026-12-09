@@ -33,6 +33,9 @@ use purr::sysio::{
 use purr::ui::ansi::parse_ansi_line;
 
 #[cfg(unix)]
+static SCRIPT_EXEC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
 fn write_executable_script(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, body).expect("write fake script");
@@ -41,8 +44,9 @@ fn write_executable_script(path: &std::path::Path, body: &str) {
 }
 
 #[cfg(unix)]
-#[test]
-fn security_ctrl_y_clipboard_blocks_shell_injection() {
+#[tokio::test]
+async fn security_ctrl_y_clipboard_blocks_shell_injection() {
+    let _guard = SCRIPT_EXEC_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("pwn_clipboard");
     let captured = dir.path().join("captured_stdin.txt");
@@ -150,6 +154,7 @@ async fn security_malicious_timestamps_rejected_in_reconnect_and_safe_in_trim() 
 #[cfg(unix)]
 #[tokio::test]
 async fn security_f6_adb_command_mode_zero_host_shell_interpretation() {
+    let _guard = SCRIPT_EXEC_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("pwn_f6_host");
     let argv_log = dir.path().join("adb_argv.log");
@@ -203,6 +208,7 @@ async fn security_f6_adb_command_mode_zero_host_shell_interpretation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn security_bugreport_getprop_path_traversal_sanitized() {
+    let _guard = SCRIPT_EXEC_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let out_dir = dir.path().join("bugreports");
     let fake_adb = dir.path().join("fake_adb.sh");
