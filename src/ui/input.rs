@@ -1,0 +1,749 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pure keyboard and mouse event handling for `purr`.
+//!
+//! Mutates [`AppState`] deterministically and returns [`UiAction`] commands
+//! for async side effects (ADB calls, clipboard, editor launch, log export).
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+use crate::engine::{add_tag_to_query, toggle_negated_tag_in_query};
+use crate::model::{PreviewMode, StreamMode, Toast};
+use crate::ui::state::{char_to_byte_index, ActiveModal, AppState, DEFAULT_TOAST_DURATION};
+
+/// Side-effectful actions requested by pure input handlers, executed by the async event loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    RefreshDevices,
+    SelectDevice(String),
+    RunAdbCommand { command: String },
+    FetchAdbCommandHelp { command: String },
+    ClearLogcat,
+    CopyLines(Vec<String>),
+    OpenInEditor(Vec<String>),
+    CopyDeviceInfoAndBugreport,
+    ExportLogs(Vec<String>),
+    SaveHistoryNow(String),
+}
+
+/// Processes a keyboard event against `state` and returns any side-effect actions.
+pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    // Global Esc / Ctrl-C: close modal if open, otherwise exit cleanly.
+    if key.code == KeyCode::Esc || (ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+        if state.active_modal != ActiveModal::None {
+            state.active_modal = ActiveModal::None;
+            return Vec::new();
+        }
+        state.should_quit = true;
+        return Vec::new();
+    }
+
+    match state.active_modal {
+        ActiveModal::DevicePicker => handle_device_picker_key(state, key),
+        ActiveModal::History => handle_history_modal_key(state, key),
+        ActiveModal::AdbCommand => handle_adb_command_modal_key(state, key),
+        ActiveModal::Help => handle_help_modal_key(state, key),
+        ActiveModal::None => handle_main_key(state, key, ctrl, alt, shift),
+    }
+}
+
+/// Processes mouse wheel / click events against `state`.
+pub fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) {
+    if state.active_modal != ActiveModal::None {
+        return;
+    }
+    match mouse.kind {
+        MouseEventKind::ScrollUp => state.move_cursor_by(-3),
+        MouseEventKind::ScrollDown => state.move_cursor_by(3),
+        _ => {}
+    }
+}
+
+fn handle_device_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.device_picker_index = state.device_picker_index.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if !state.devices.is_empty() {
+                state.device_picker_index =
+                    (state.device_picker_index + 1).min(state.devices.len() - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::Char('r') | KeyCode::F(5) => {
+            state.set_toast(Toast::info("Refreshing devices..."), DEFAULT_TOAST_DURATION);
+            vec![UiAction::RefreshDevices]
+        }
+        KeyCode::Enter => {
+            if let Some(dev) = state.devices.get(state.device_picker_index).cloned() {
+                state.active_modal = ActiveModal::None;
+                state.current_serial = Some(dev.serial.clone());
+                state.current_device = Some(dev.clone());
+                state.is_offline = false;
+                vec![UiAction::SelectDevice(dev.serial)]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn handle_history_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
+    let entries = state.filtered_history_entries();
+    match key.code {
+        KeyCode::Up => {
+            state.history_modal_index = state.history_modal_index.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Down => {
+            if !entries.is_empty() {
+                state.history_modal_index =
+                    (state.history_modal_index + 1).min(entries.len() - 1);
+            }
+            Vec::new()
+        }
+        KeyCode::Backspace => {
+            state.history_modal_filter.pop();
+            state.history_modal_index = 0;
+            Vec::new()
+        }
+        KeyCode::Enter => {
+            if let Some(selected) = entries.get(state.history_modal_index).cloned() {
+                state.active_modal = ActiveModal::None;
+                state.history_modal_filter.clear();
+                state.set_query(selected.clone(), false);
+                state.last_saved_query = selected.clone();
+                vec![UiAction::SaveHistoryNow(selected)]
+            } else {
+                state.active_modal = ActiveModal::None;
+                Vec::new()
+            }
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.history_modal_filter.push(c);
+            state.history_modal_index = 0;
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn handle_adb_command_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Enter => {
+            let cmd = state.adb_cmd_input.trim().to_owned();
+            if cmd.is_empty() {
+                return Vec::new();
+            }
+            state.active_modal = ActiveModal::None;
+            if state.stream_mode != StreamMode::AdbCommand {
+                state.prev_stream_mode = state.stream_mode;
+            }
+            state.stream_mode = StreamMode::AdbCommand;
+            state.adb_cmd_running = true;
+            state.adb_cmd_last = Some(cmd.clone());
+            state.filter_dirty = true;
+            vec![UiAction::RunAdbCommand { command: cmd }]
+        }
+        KeyCode::Char('h' | 'H') if ctrl => {
+            let cmd = state.adb_cmd_input.trim().to_owned();
+            if cmd.is_empty() {
+                state.set_toast(
+                    Toast::warning("Type a command first to fetch help"),
+                    DEFAULT_TOAST_DURATION,
+                );
+                return Vec::new();
+            }
+            state.active_modal = ActiveModal::None;
+            if state.stream_mode != StreamMode::AdbCommand {
+                state.prev_stream_mode = state.stream_mode;
+            }
+            state.stream_mode = StreamMode::AdbCommand;
+            state.adb_cmd_running = true;
+            state.adb_cmd_last = Some(format!("{cmd} --help"));
+            state.filter_dirty = true;
+            vec![UiAction::FetchAdbCommandHelp { command: cmd }]
+        }
+        KeyCode::Backspace => {
+            if state.adb_cmd_cursor > 0 {
+                let end = char_to_byte_index(&state.adb_cmd_input, state.adb_cmd_cursor);
+                let start = char_to_byte_index(&state.adb_cmd_input, state.adb_cmd_cursor - 1);
+                state.adb_cmd_input.replace_range(start..end, "");
+                state.adb_cmd_cursor -= 1;
+            }
+            Vec::new()
+        }
+        KeyCode::Delete => {
+            let len = state.adb_cmd_input.chars().count();
+            if state.adb_cmd_cursor < len {
+                let start = char_to_byte_index(&state.adb_cmd_input, state.adb_cmd_cursor);
+                let end = char_to_byte_index(&state.adb_cmd_input, state.adb_cmd_cursor + 1);
+                state.adb_cmd_input.replace_range(start..end, "");
+            }
+            Vec::new()
+        }
+        KeyCode::Left => {
+            state.adb_cmd_cursor = state.adb_cmd_cursor.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Right => {
+            let len = state.adb_cmd_input.chars().count();
+            state.adb_cmd_cursor = (state.adb_cmd_cursor + 1).min(len);
+            Vec::new()
+        }
+        KeyCode::Home | KeyCode::Char('a') if ctrl || key.code == KeyCode::Home => {
+            state.adb_cmd_cursor = 0;
+            Vec::new()
+        }
+        KeyCode::End | KeyCode::Char('e') if ctrl || key.code == KeyCode::End => {
+            state.adb_cmd_cursor = state.adb_cmd_input.chars().count();
+            Vec::new()
+        }
+        KeyCode::Char('u') if ctrl => {
+            state.adb_cmd_input.clear();
+            state.adb_cmd_cursor = 0;
+            Vec::new()
+        }
+        KeyCode::Char(c) if !ctrl => {
+            let byte_idx = char_to_byte_index(&state.adb_cmd_input, state.adb_cmd_cursor);
+            state.adb_cmd_input.insert(byte_idx, c);
+            state.adb_cmd_cursor += 1;
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn handle_help_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
+    match key.code {
+        KeyCode::Char('?' | 'q') | KeyCode::F(7) => {
+            state.active_modal = ActiveModal::None;
+            Vec::new()
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.help_scroll = state.help_scroll.saturating_sub(1);
+            Vec::new()
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.help_scroll = state.help_scroll.saturating_add(1);
+            Vec::new()
+        }
+        KeyCode::PageUp => {
+            state.help_scroll = state.help_scroll.saturating_sub(10);
+            Vec::new()
+        }
+        KeyCode::PageDown => {
+            state.help_scroll = state.help_scroll.saturating_add(10);
+            Vec::new()
+        }
+        KeyCode::Home => {
+            state.help_scroll = 0;
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn handle_main_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Vec<UiAction> {
+    // Function keys (F1-F10)
+    match key.code {
+        KeyCode::F(1) => {
+            set_stream_mode(state, StreamMode::Error);
+            return Vec::new();
+        }
+        KeyCode::F(2) => {
+            set_stream_mode(state, StreamMode::Warning);
+            return Vec::new();
+        }
+        KeyCode::F(3) => {
+            set_stream_mode(state, StreamMode::Info);
+            return Vec::new();
+        }
+        KeyCode::F(4) => {
+            set_stream_mode(state, StreamMode::Verbose);
+            return Vec::new();
+        }
+        KeyCode::F(5) => {
+            state.active_modal = ActiveModal::DevicePicker;
+            state.device_picker_index = state
+                .current_serial
+                .as_ref()
+                .and_then(|s| state.devices.iter().position(|d| &d.serial == s))
+                .unwrap_or(0);
+            return vec![UiAction::RefreshDevices];
+        }
+        KeyCode::F(6) => {
+            state.active_modal = ActiveModal::AdbCommand;
+            state.adb_cmd_cursor = state.adb_cmd_input.chars().count();
+            return Vec::new();
+        }
+        KeyCode::F(7) => {
+            state.preview_mode = PreviewMode::Instructions;
+            state.last_preview_mode = PreviewMode::Instructions;
+            state.preview_scroll = 0;
+            return Vec::new();
+        }
+        KeyCode::F(9) => {
+            state.preview_mode = PreviewMode::CurrentStreamContext;
+            state.last_preview_mode = PreviewMode::CurrentStreamContext;
+            state.preview_scroll = 0;
+            return Vec::new();
+        }
+        KeyCode::F(10) => {
+            state.preview_mode = PreviewMode::VerboseContext;
+            state.last_preview_mode = PreviewMode::VerboseContext;
+            state.preview_scroll = 0;
+            return Vec::new();
+        }
+        _ => {}
+    }
+
+    // Ctrl + Alt chords
+    if ctrl && alt {
+        match key.code {
+            KeyCode::Char('s' | 'S') => {
+                if let Some(tag) = state
+                    .selected_entry()
+                    .map(|e| e.tag.clone())
+                    .filter(|t| !t.is_empty())
+                {
+                    let updated = add_tag_to_query(&state.query, &tag);
+                    state.set_query(updated, true);
+                    state.set_toast(Toast::info(format!("Added tag:{tag}")), DEFAULT_TOAST_DURATION);
+                } else {
+                    state.set_toast(
+                        Toast::warning("No tag on selected line"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some(tag) = state
+                    .selected_entry()
+                    .map(|e| e.tag.clone())
+                    .filter(|t| !t.is_empty())
+                {
+                    let updated = toggle_negated_tag_in_query(&state.query, &tag);
+                    state.set_query(updated, true);
+                    state.set_toast(
+                        Toast::info(format!("Toggled !tag:{tag}")),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                } else {
+                    state.set_toast(
+                        Toast::warning("No tag on selected line"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('t' | 'T') => {
+                state.trim_after_id = None;
+                state.trim_timestamp = None;
+                state.filter_dirty = true;
+                state.set_toast(Toast::info("Trim cleared"), DEFAULT_TOAST_DURATION);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+
+    // Alt + Shift + Up / Down: cycle query history inline
+    if alt && shift {
+        match key.code {
+            KeyCode::Up => {
+                cycle_history(state, true);
+                return Vec::new();
+            }
+            KeyCode::Down => {
+                cycle_history(state, false);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+
+    // Alt-only chords
+    if alt && !ctrl {
+        match key.code {
+            KeyCode::Char('d' | 'D') => {
+                // Toggle `level:debug` in query for convenient Debug-level filtering
+                let token = "level:debug";
+                let updated = if state.query.split_whitespace().any(|t| t.eq_ignore_ascii_case(token)) {
+                    state
+                        .query
+                        .split_whitespace()
+                        .filter(|t| !t.eq_ignore_ascii_case(token))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else if state.query.trim().is_empty() {
+                    token.to_owned()
+                } else {
+                    format!("{} {token}", state.query.trim_end())
+                };
+                state.set_query(updated, true);
+                return Vec::new();
+            }
+            KeyCode::Char('e' | 'E') => {
+                state.query_cursor = state.query.chars().count();
+                return Vec::new();
+            }
+            KeyCode::Backspace => {
+                delete_prev_word(state);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+
+    // Ctrl-only chords
+    if ctrl && !alt {
+        match key.code {
+            KeyCode::Char('p' | 'P') => {
+                if state.preview_mode == PreviewMode::Hidden {
+                    let next = if state.last_preview_mode == PreviewMode::Hidden {
+                        PreviewMode::Instructions
+                    } else {
+                        state.last_preview_mode
+                    };
+                    state.preview_mode = next;
+                } else {
+                    state.last_preview_mode = state.preview_mode;
+                    state.preview_mode = PreviewMode::Hidden;
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('r' | 'R') => {
+                state.active_modal = ActiveModal::History;
+                state.history_modal_index = 0;
+                state.history_modal_filter.clear();
+                return Vec::new();
+            }
+            KeyCode::Char('s' | 'S') => {
+                state.scroll_lock = !state.scroll_lock;
+                if !state.scroll_lock && !state.filtered.is_empty() {
+                    state.selected_index = state.filtered.len() - 1;
+                    state.adjust_scroll();
+                }
+                let label = if state.scroll_lock { "ON" } else { "OFF" };
+                state.set_toast(
+                    Toast::info(format!("Scroll lock: {label}")),
+                    DEFAULT_TOAST_DURATION,
+                );
+                return Vec::new();
+            }
+            KeyCode::Char('f' | 'F') => {
+                let target_id = state.selected_entry_id();
+                state.scroll_lock = true;
+                state.set_query(String::new(), false);
+                state.recompute_filter();
+                if let Some(id) = target_id {
+                    state.jump_to_entry_id(id);
+                    state.set_toast(
+                        Toast::info(format!("Jumped to line #{id} (scroll lock ON)")),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('j' | 'J') => {
+                state.sort_mode = state.sort_mode.toggle();
+                state.filter_dirty = true;
+                state.set_toast(
+                    Toast::info(format!("Sort: {}", state.sort_mode.label())),
+                    DEFAULT_TOAST_DURATION,
+                );
+                return Vec::new();
+            }
+            KeyCode::Char('u' | 'U') => {
+                state.unique_mode = !state.unique_mode;
+                state.filter_dirty = true;
+                let label = if state.unique_mode { "ON" } else { "OFF" };
+                state.set_toast(
+                    Toast::info(format!("Unique mode: {label}")),
+                    DEFAULT_TOAST_DURATION,
+                );
+                return Vec::new();
+            }
+            KeyCode::Char('t' | 'T') => {
+                if let Some(entry) = state.selected_entry().cloned() {
+                    state.trim_after_id = Some(entry.id);
+                    state.trim_timestamp = entry.timestamp.clone();
+                    state.filter_dirty = true;
+                    let label = entry
+                        .timestamp
+                        .unwrap_or_else(|| format!("#{}", entry.id));
+                    state.set_toast(
+                        Toast::info(format!("Trimmed logs to >= {label}")),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                } else {
+                    state.set_toast(
+                        Toast::warning("No log line selected to trim"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                }
+                return Vec::new();
+            }
+            KeyCode::Char('w' | 'W') => {
+                state.store.clear();
+                state.filtered.clear();
+                state.selected_ids.clear();
+                state.selected_index = 0;
+                state.scroll_offset = 0;
+                state.trim_after_id = None;
+                state.trim_timestamp = None;
+                state.filter_dirty = true;
+                state.set_toast(Toast::info("Clearing logcat..."), DEFAULT_TOAST_DURATION);
+                return vec![UiAction::ClearLogcat];
+            }
+            KeyCode::Char('y' | 'Y') => {
+                let lines = state.selected_lines_or_current();
+                if lines.is_empty() {
+                    state.set_toast(
+                        Toast::warning("Nothing selected to copy"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
+                return vec![UiAction::CopyLines(lines)];
+            }
+            KeyCode::Char('v' | 'V') => {
+                let lines = if !state.selected_ids.is_empty() {
+                    state.selected_lines_or_current()
+                } else {
+                    state.all_filtered_lines()
+                };
+                if lines.is_empty() {
+                    state.set_toast(
+                        Toast::warning("No lines to open in editor"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
+                return vec![UiAction::OpenInEditor(lines)];
+            }
+            KeyCode::Char('\\') => {
+                return vec![UiAction::CopyDeviceInfoAndBugreport];
+            }
+            KeyCode::Char('e' | 'E') => {
+                let lines = state.all_filtered_lines();
+                if lines.is_empty() {
+                    state.set_toast(
+                        Toast::warning("No filtered logs to export"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
+                return vec![UiAction::ExportLogs(lines)];
+            }
+            KeyCode::Char('a' | 'A') => {
+                state.query_cursor = 0;
+                return Vec::new();
+            }
+            KeyCode::Char('k' | 'K') => {
+                state.kill_query_to_end();
+                return Vec::new();
+            }
+            KeyCode::Backspace => {
+                delete_prev_word(state);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+
+    // Shift-modified navigation: preview scrolling & horizontal log scrolling
+    if shift && !ctrl && !alt {
+        match key.code {
+            KeyCode::Up => {
+                state.preview_scroll = state.preview_scroll.saturating_sub(1);
+                return Vec::new();
+            }
+            KeyCode::Down => {
+                state.preview_scroll = state.preview_scroll.saturating_add(1);
+                return Vec::new();
+            }
+            KeyCode::PageUp => {
+                state.preview_scroll = state.preview_scroll.saturating_sub(10);
+                return Vec::new();
+            }
+            KeyCode::PageDown => {
+                state.preview_scroll = state.preview_scroll.saturating_add(10);
+                return Vec::new();
+            }
+            KeyCode::Home => {
+                state.preview_scroll = 0;
+                return Vec::new();
+            }
+            KeyCode::End => {
+                state.preview_scroll = usize::MAX / 2;
+                return Vec::new();
+            }
+            KeyCode::Left => {
+                state.horizontal_scroll = state.horizontal_scroll.saturating_sub(8);
+                return Vec::new();
+            }
+            KeyCode::Right => {
+                state.horizontal_scroll = state.horizontal_scroll.saturating_add(8);
+                return Vec::new();
+            }
+            _ => {}
+        }
+    }
+
+    // Unmodified keys: navigation, Tab multi-select, ? help, and query editing
+    match key.code {
+        KeyCode::Up => {
+            state.move_cursor_by(-1);
+        }
+        KeyCode::Down => {
+            state.move_cursor_by(1);
+        }
+        KeyCode::PageUp => {
+            let step = state.viewport_height.max(1) as isize;
+            state.move_cursor_by(-step);
+        }
+        KeyCode::PageDown => {
+            let step = state.viewport_height.max(1) as isize;
+            state.move_cursor_by(step);
+        }
+        KeyCode::Home => {
+            if !state.filtered.is_empty() {
+                state.selected_index = 0;
+                state.scroll_lock = true;
+                state.preview_scroll = 0;
+                state.adjust_scroll();
+            }
+        }
+        KeyCode::End => {
+            if !state.filtered.is_empty() {
+                state.selected_index = state.filtered.len() - 1;
+                state.preview_scroll = 0;
+                state.adjust_scroll();
+            }
+        }
+        KeyCode::Tab => {
+            if let Some(id) = state.selected_entry_id() {
+                if !state.selected_ids.remove(&id) {
+                    state.selected_ids.insert(id);
+                }
+                if state.selected_index + 1 < state.filtered.len() {
+                    state.move_cursor_by(1);
+                }
+            }
+        }
+        KeyCode::Left => {
+            state.query_cursor = state.query_cursor.saturating_sub(1);
+        }
+        KeyCode::Right => {
+            let len = state.query.chars().count();
+            state.query_cursor = (state.query_cursor + 1).min(len);
+        }
+        KeyCode::Backspace => {
+            state.backspace_query();
+        }
+        KeyCode::Delete => {
+            state.delete_query_char();
+        }
+        KeyCode::Char('?') if state.query.is_empty() => {
+            state.active_modal = ActiveModal::Help;
+            state.help_scroll = 0;
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            state.insert_query_char(c);
+        }
+        _ => {}
+    }
+
+    Vec::new()
+}
+
+fn set_stream_mode(state: &mut AppState, mode: StreamMode) {
+    if state.stream_mode != mode {
+        state.stream_mode = mode;
+        state.prev_stream_mode = mode;
+        state.filter_dirty = true;
+        state.preview_scroll = 0;
+    }
+}
+
+fn cycle_history(state: &mut AppState, older: bool) {
+    if state.history_entries.is_empty() {
+        return;
+    }
+    let len = state.history_entries.len();
+    // `history_entries` is newest-first (index 0 = most recent).
+    if older {
+        let next_idx = match state.history_cycle_index {
+            None => {
+                state.history_stashed_query = Some(state.query.clone());
+                0
+            }
+            Some(i) if i + 1 < len => i + 1,
+            Some(i) => i,
+        };
+        state.history_cycle_index = Some(next_idx);
+        let q = state.history_entries[next_idx].clone();
+        state.set_query(q, false);
+    } else if let Some(idx) = state.history_cycle_index {
+        if idx > 0 {
+            let next_idx = idx - 1;
+            state.history_cycle_index = Some(next_idx);
+            let q = state.history_entries[next_idx].clone();
+            state.set_query(q, false);
+        } else {
+            state.history_cycle_index = None;
+            let restored = state.history_stashed_query.take().unwrap_or_default();
+            state.set_query(restored, false);
+        }
+    }
+}
+
+fn delete_prev_word(state: &mut AppState) {
+    if state.query_cursor == 0 {
+        return;
+    }
+    let chars: Vec<char> = state.query.chars().collect();
+    let mut new_cursor = state.query_cursor.min(chars.len());
+    while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
+        new_cursor -= 1;
+    }
+    while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
+        new_cursor -= 1;
+    }
+    let start_byte = char_to_byte_index(&state.query, new_cursor);
+    let end_byte = char_to_byte_index(&state.query, state.query_cursor);
+    state.query.replace_range(start_byte..end_byte, "");
+    state.query_cursor = new_cursor;
+    let q = state.query.clone();
+    state.set_query(q, true);
+    state.query_cursor = new_cursor;
+}
