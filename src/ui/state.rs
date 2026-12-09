@@ -126,22 +126,17 @@ pub struct AppState {
     pub stats_top_tags: Vec<TagStat>,
     pub ingestion_samples: VecDeque<(Instant, usize)>,
 
-    // Toast expiration
+    // Toast expiration & spinner animation
     pub toast_expires_at: Option<Instant>,
+    pub spinner_tick: usize,
 }
 
 impl AppState {
     pub fn new(cli: &CliArgs, config: &AppConfig) -> Self {
-        let preview_mode = if cli.no_instructions {
-            PreviewMode::Hidden
-        } else {
-            PreviewMode::Instructions
-        };
-        let last_preview_mode = if preview_mode == PreviewMode::Hidden {
-            PreviewMode::Instructions
-        } else {
-            preview_mode
-        };
+        // Launch with full-width logs by default (`-i`/`--no-instructions` accepted for compat).
+        let _ = cli.no_instructions;
+        let preview_mode = PreviewMode::Hidden;
+        let last_preview_mode = PreviewMode::CurrentStreamContext;
 
         // When --package is specified, start with Some(vec![]) (0 matches) until pidof resolves,
         // never None (which would leak unrelated processes).
@@ -221,6 +216,7 @@ impl AppState {
             ingestion_samples: VecDeque::new(),
 
             toast_expires_at: None,
+            spinner_tick: 0,
         };
 
         // Surface non-fatal config.toml warning if present

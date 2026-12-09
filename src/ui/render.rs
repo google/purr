@@ -12,24 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! High-density, flicker-free `ratatui` renderer for `purr`.
+//! Modern, calm, high-density `ratatui` renderer for `purr`:
+//! - Full-width aligned log viewport with `pidcat`-style hash-colored fixed-width tags
+//! - Crisp colored level pills (`E`/`F`/`W`/`I`/`D`/`V`), compact `HH:MM:SS.mmm` timestamps,
+//!   and structured `│ ` multiline stack-trace indentation
+//! - Full-width bottom context preview (`F9`/`F10`) with `BorderType::Rounded` and `Scrollbar`
+//! - Calm 1-line top bar with segmented level tabs & active-only mode pills
+//! - Styled search bar with placeholder + inline toast, plus dedicated 1-line key-hint footer
+//! - Rounded, padded modals (`F5`, `F6`, `F8` Stats with proportion bars, `Ctrl-R`, `Alt-P`, `?`/`F7` 2-col Help)
 
 use std::time::Instant;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::engine::compute_match_spans;
 use crate::model::{
-    ConnectionState, DeviceState, LogEntry, LogLevel, PreviewMode, StreamMode, Toast, ToastLevel,
+    ConnectionState, DeviceState, LogEntry, LogLevel, PreviewMode, SortMode, StreamMode, Toast,
+    ToastLevel,
 };
 use crate::ui::ansi::{apply_highlight_spans, parse_ansi_line};
 use crate::ui::state::{ActiveModal, AppState};
 use crate::ui::theme::ThemePalette;
+
+const TAG_COL_WIDTH: usize = 20;
+const STATS_TAG_WIDTH: usize = 26;
+const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Renders a complete TUI frame from [`AppState`].
 pub fn render_frame(frame: &mut Frame<'_>, state: &AppState) {
@@ -39,36 +54,32 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &AppState) {
     }
 
     let palette = ThemePalette::for_theme(state.theme);
-    let active_toast = effective_toast(state);
-    let has_toast = active_toast.is_some() && area.height >= 5;
-    let header_height = if area.height >= 4 { 1 } else { 0 };
-    let toast_height = if has_toast { 1 } else { 0 };
-    let footer_height = if area.height >= 3 { 1 } else { 0 };
+    let header_height = if area.height >= 3 { 1 } else { 0 };
+    let search_height = if area.height >= 2 { 1 } else { 0 };
+    let footer_height = if area.height >= 5 { 1 } else { 0 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_height),
             Constraint::Min(1),
-            Constraint::Length(toast_height),
+            Constraint::Length(search_height),
             Constraint::Length(footer_height),
         ])
         .split(area);
 
     if header_height > 0 {
-        render_header(frame, chunks[0], state, &palette);
+        render_top_bar(frame, chunks[0], state, &palette);
     }
 
     render_body(frame, chunks[1], state, &palette);
 
-    if let Some(toast) = active_toast {
-        if toast_height > 0 {
-            render_toast(frame, chunks[2], &toast, &palette);
-        }
+    if search_height > 0 {
+        render_search_bar(frame, chunks[2], state, &palette);
     }
 
     if footer_height > 0 {
-        render_query_bar(frame, chunks[3], state, &palette);
+        render_footer_hints(frame, chunks[3], &palette);
     }
 
     match state.active_modal {
@@ -89,213 +100,178 @@ fn effective_toast(state: &AppState) -> Option<Toast> {
     state.toast.clone()
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
-    let mut spans: Vec<Span<'static>> = Vec::new();
+fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
+    let bg = Style::default().bg(palette.surface_bg);
+    let mut left: Vec<Span<'static>> = Vec::new();
 
+    // Connection dot + device serial / offline file badge
     match &state.connection {
         ConnectionState::Connected(serial) => {
-            spans.push(Span::styled(
-                " => ",
-                Style::default()
-                    .fg(palette.level_info)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            let label = if let Some(model) = state
-                .current_device
-                .as_ref()
-                .and_then(|d| d.model.as_deref())
-            {
-                format!("{serial} ({model})")
-            } else {
-                serial.clone()
-            };
-            spans.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(palette.header_fg)
-                    .add_modifier(Modifier::BOLD),
+            left.push(Span::styled(" ● ", bg.fg(palette.level_info)));
+            left.push(Span::styled(
+                serial.clone(),
+                bg.fg(palette.header_fg).add_modifier(Modifier::BOLD),
             ));
         }
         ConnectionState::Reconnecting {
             serial, attempt, ..
         } => {
-            spans.push(Span::styled(
-                " != ",
-                Style::default()
-                    .fg(palette.level_error)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                format!("{serial} (reconnecting #{attempt})"),
-                Style::default().fg(palette.level_warn),
+            left.push(Span::styled(" ● ", bg.fg(palette.level_warn)));
+            left.push(Span::styled(
+                format!("{serial} (retry #{attempt})"),
+                bg.fg(palette.level_warn),
             ));
         }
         ConnectionState::Disconnected(msg) => {
-            spans.push(Span::styled(
-                " != ",
-                Style::default()
-                    .fg(palette.level_error)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                msg.clone(),
-                Style::default().fg(palette.level_error),
-            ));
+            left.push(Span::styled(" ● ", bg.fg(palette.level_error)));
+            left.push(Span::styled(msg.clone(), bg.fg(palette.level_error)));
         }
         ConnectionState::Connecting => {
-            spans.push(Span::styled(
-                " .. ",
-                Style::default()
-                    .fg(palette.level_warn)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                "Connecting",
-                Style::default().fg(palette.level_warn),
-            ));
+            left.push(Span::styled(" ● ", bg.fg(palette.level_warn)));
+            left.push(Span::styled("Connecting", bg.fg(palette.level_warn)));
         }
         ConnectionState::OfflineFile(name) => {
-            spans.push(Span::styled(
+            left.push(Span::styled(
                 " [FILE] ",
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
+                bg.fg(palette.accent).add_modifier(Modifier::BOLD),
             ));
-            spans.push(Span::styled(
+            left.push(Span::styled(
                 name.clone(),
-                Style::default().fg(palette.header_fg),
+                bg.fg(palette.header_fg).add_modifier(Modifier::BOLD),
             ));
         }
     }
 
-    let sep = || Span::styled(" | ", Style::default().fg(palette.text_muted));
+    left.push(Span::styled("  ", bg));
 
-    spans.push(sep());
-    let stream_color = match state.stream_mode {
-        StreamMode::Error => palette.level_error,
-        StreamMode::Warning => palette.level_warn,
-        StreamMode::Info => palette.level_info,
-        StreamMode::Verbose => palette.accent,
-        StreamMode::AdbCommand => palette.repeat_badge_fg,
-    };
-    spans.push(Span::styled(
-        format!("STREAM:{}", state.stream_mode.label()),
-        Style::default()
-            .fg(stream_color)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    spans.push(sep());
-    spans.push(Span::styled(
-        format!("SORT:{}", state.sort_mode.label()),
-        Style::default().fg(palette.header_fg),
-    ));
-
-    spans.push(sep());
-    let (lock_label, lock_color) = if state.scroll_lock {
-        ("LOCK:ON", palette.level_warn)
+    // Segmented level tabs (only active tab highlighted)
+    if state.stream_mode == StreamMode::AdbCommand {
+        left.push(Span::styled(
+            " F6 ADB ",
+            Style::default()
+                .bg(palette.repeat_badge_fg)
+                .fg(palette.tab_active_fg)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else {
-        ("LOCK:OFF", palette.text_muted)
-    };
-    spans.push(Span::styled(lock_label, Style::default().fg(lock_color)));
-
-    spans.push(sep());
-    let (uniq_label, uniq_color) = if state.unique_mode {
-        ("UNIQ:ON", palette.repeat_badge_fg)
-    } else {
-        ("UNIQ:OFF", palette.text_muted)
-    };
-    spans.push(Span::styled(
-        uniq_label,
-        Style::default()
-            .fg(uniq_color)
-            .add_modifier(if state.unique_mode {
-                Modifier::BOLD
+        let tabs = [
+            (StreamMode::Error, "F1 Err"),
+            (StreamMode::Warning, "F2 Warn"),
+            (StreamMode::Info, "F3 Info"),
+            (StreamMode::Verbose, "F4 Verb"),
+        ];
+        for (mode, label) in tabs {
+            if state.stream_mode == mode {
+                left.push(Span::styled(
+                    format!(" {label} "),
+                    Style::default()
+                        .bg(palette.tab_active_bg)
+                        .fg(palette.tab_active_fg)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else {
-                Modifier::empty()
-            }),
-    ));
+                left.push(Span::styled(
+                    format!(" {label} "),
+                    bg.fg(palette.text_muted),
+                ));
+            }
+        }
+    }
 
+    // Compact colored pills ONLY for active modes (zero KEY:OFF clutter!)
+    let mut push_pill = |text: String, fg: ratatui::style::Color| {
+        left.push(Span::styled(" ", bg));
+        left.push(Span::styled(
+            format!(" {text} "),
+            Style::default()
+                .bg(palette.pill_bg)
+                .fg(fg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    };
+
+    if state.unique_mode {
+        push_pill("UNIQUE".to_owned(), palette.repeat_badge_fg);
+    }
+    if state.sort_mode == SortMode::Relevance {
+        push_pill("RELEVANCE".to_owned(), palette.accent);
+    }
+    if state.scroll_lock {
+        push_pill("LOCK".to_owned(), palette.level_warn);
+    }
     if state.line_wrap {
-        spans.push(sep());
-        spans.push(Span::styled("WRAP", Style::default().fg(palette.accent)));
+        push_pill("WRAP".to_owned(), palette.accent);
     }
-
     if state.relative_time {
-        spans.push(sep());
-        spans.push(Span::styled("ΔT", Style::default().fg(palette.delta_fg)));
+        push_pill("ΔT".to_owned(), palette.delta_fg);
     }
-
     if state.trim_after_id.is_some() {
-        spans.push(sep());
-        let label = match &state.trim_timestamp {
-            Some(ts) => format!("TRIM:{ts}"),
-            None => "TRIM:ON".to_owned(),
-        };
-        spans.push(Span::styled(
-            label,
-            Style::default()
-                .fg(palette.level_warn)
-                .add_modifier(Modifier::BOLD),
-        ));
+        push_pill("TRIM".to_owned(), palette.level_warn);
     }
-
     if let Some(ref pkg) = state.package_name {
-        spans.push(sep());
-        spans.push(Span::styled(
-            format!("PKG:{pkg}"),
-            Style::default().fg(palette.accent),
-        ));
+        push_pill(format!("PKG:{pkg}"), palette.accent);
     }
-
     if !state.bookmarks.is_empty() {
-        spans.push(sep());
-        spans.push(Span::styled(
-            format!("BM:{}", state.bookmarks.len()),
-            Style::default()
-                .fg(palette.bookmark_fg)
-                .add_modifier(Modifier::BOLD),
-        ));
+        push_pill(format!("BM:{}", state.bookmarks.len()), palette.bookmark_fg);
     }
-
     if !state.selected_ids.is_empty() {
-        spans.push(sep());
-        spans.push(Span::styled(
+        push_pill(
             format!("SEL:{}", state.selected_ids.len()),
-            Style::default()
-                .fg(palette.multiselect_fg)
-                .add_modifier(Modifier::BOLD),
+            palette.multiselect_fg,
+        );
+    }
+    if state.mouse_enabled {
+        push_pill("MOUSE".to_owned(), palette.text_secondary);
+    }
+
+    // Right-aligned matched/total count + live ingestion rate
+    let rate = state.rolling_lines_per_sec(Instant::now());
+    let right_text = if rate >= 1.0 && !state.is_offline {
+        format!(
+            " {} / {} · {:.0}/s ",
+            state.filtered.len(),
+            state.active_store().len(),
+            rate
+        )
+    } else {
+        format!(
+            " {} / {} ",
+            state.filtered.len(),
+            state.active_store().len()
+        )
+    };
+
+    let left_width: usize = left.iter().map(|s| s.content.width()).sum();
+    let right_width = right_text.width();
+    let total_width = area.width as usize;
+
+    if total_width > left_width + right_width {
+        let pad = total_width - left_width - right_width;
+        left.push(Span::styled(" ".repeat(pad), bg));
+        left.push(Span::styled(
+            right_text,
+            bg.fg(palette.text_secondary).add_modifier(Modifier::BOLD),
         ));
     }
 
-    spans.push(sep());
-    spans.push(Span::styled(
-        format!("{}/{}", state.filtered.len(), state.active_store().len()),
-        Style::default()
-            .fg(palette.header_fg)
-            .add_modifier(Modifier::BOLD),
-    ));
-
-    let header = Paragraph::new(Line::from(spans))
-        .style(Style::default().bg(palette.header_bg).fg(palette.header_fg));
-    frame.render_widget(header, area);
+    frame.render_widget(Paragraph::new(Line::from(left)).style(bg), area);
 }
 
 fn render_body(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
-    if state.preview_mode == PreviewMode::Hidden || area.width < 24 || area.height < 6 {
+    let show_preview = matches!(
+        state.preview_mode,
+        PreviewMode::CurrentStreamContext | PreviewMode::VerboseContext
+    ) && area.height >= 10;
+
+    if !show_preview {
         render_log_viewport(frame, area, state, palette);
         return;
     }
 
-    let direction = if area.width >= 100 {
-        Direction::Horizontal
-    } else {
-        Direction::Vertical
-    };
-
+    // Full-width bottom split (60% logs / 40% context preview) so full messages stay readable!
     let panes = Layout::default()
-        .direction(direction)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(area);
 
     render_log_viewport(frame, panes[0], state, palette);
@@ -308,52 +284,67 @@ fn render_log_viewport(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let title = if state.stream_mode == StreamMode::AdbCommand {
-        match &state.adb_cmd_last {
-            Some(cmd) if state.adb_cmd_running => format!(" ADB Command: {cmd} (running...) "),
-            Some(cmd) => format!(" ADB Command: {cmd} "),
-            None => " ADB Command ".to_owned(),
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    // 1-line muted column header + log rows below it
+    let header_rows = if area.height >= 3 { 1 } else { 0 };
+    let vchunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(header_rows), Constraint::Min(1)])
+        .split(area);
+
+    if header_rows > 0 {
+        render_column_header(frame, vchunks[0], state, palette);
+    }
+
+    let list_area = vchunks[1];
+    // Reserve 1 right-edge column for Scrollbar when wide enough
+    let has_scrollbar = list_area.width >= 20 && state.filtered.len() > list_area.height as usize;
+    let content_area = if has_scrollbar {
+        Rect {
+            width: list_area.width.saturating_sub(1),
+            ..list_area
         }
     } else {
-        " Logs ".to_owned()
+        list_area
     };
 
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(palette.border))
-        .title(Span::styled(title, Style::default().fg(palette.title)));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    // Record exact rendered viewport geometry for accurate scrolling (bug #7) & mouse clicks (bug #15).
-    state.last_log_area.set(inner);
+    // Record exact rendered log-rows geometry for scrolling (bug #7) & mouse clicks (bug #15).
+    state.last_log_area.set(content_area);
     state
         .last_log_viewport_height
-        .set((inner.height as usize).max(1));
+        .set((content_area.height as usize).max(1));
 
-    if inner.width == 0 || inner.height == 0 {
+    if content_area.width == 0 || content_area.height == 0 {
         return;
     }
 
     let store = state.active_store();
-    let visible_rows = inner.height as usize;
+    let visible_rows = content_area.height as usize;
 
     if state.filtered.is_empty() {
-        let empty_msg = if store.is_empty() {
-            if state.adb_cmd_running {
-                "Running ADB command..."
+        let empty_line = if store.is_empty() {
+            let spin = BRAILLE_SPINNER[state.spinner_tick % BRAILLE_SPINNER.len()];
+            let msg = if state.adb_cmd_running {
+                match &state.adb_cmd_last {
+                    Some(cmd) => format!(" {spin} Running `adb shell {cmd}`…"),
+                    None => format!(" {spin} Running ADB command…"),
+                }
+            } else if let Some(ref serial) = state.current_serial {
+                format!(" {spin} Waiting for logs from {serial}…")
             } else {
-                "Waiting for logs..."
-            }
+                format!(" {spin} Waiting for logs…")
+            };
+            Line::from(Span::styled(msg, Style::default().fg(palette.accent)))
         } else {
-            "No log lines match the current filter."
+            Line::from(Span::styled(
+                "  No log lines match the current filter.",
+                Style::default().fg(palette.text_muted),
+            ))
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            empty_msg,
-            Style::default().fg(palette.text_muted),
-        )));
-        frame.render_widget(p, inner);
+        frame.render_widget(Paragraph::new(empty_line), content_area);
         return;
     }
 
@@ -361,6 +352,7 @@ fn render_log_viewport(
         .scroll_offset
         .min(state.filtered.len().saturating_sub(1));
     let end = (start + visible_rows).min(state.filtered.len());
+    let any_bookmarks = !state.bookmarks.is_empty();
 
     let mut prev_ts_ms: Option<i64> = if start > 0 {
         let prev_m = state.filtered[start - 1];
@@ -373,6 +365,7 @@ fn render_log_viewport(
     };
 
     let has_query = !state.parsed_query.clauses.is_empty();
+    let row_width = content_area.width as usize;
     let mut lines = Vec::with_capacity(end - start);
 
     for (rel_idx, matched) in state.filtered[start..end].iter().enumerate() {
@@ -421,10 +414,13 @@ fn render_log_viewport(
                 is_cursor,
                 is_selected,
                 is_bookmarked,
+                any_bookmarks,
                 repeat,
                 delta_str.as_deref(),
                 &match_spans,
                 h_scroll,
+                false, // compact main viewport (no TID)
+                if state.line_wrap { None } else { Some(row_width) },
                 palette,
             );
             lines.push(line);
@@ -435,7 +431,54 @@ fn render_log_viewport(
     if state.line_wrap {
         paragraph = paragraph.wrap(Wrap { trim: false });
     }
-    frame.render_widget(paragraph, inner);
+    frame.render_widget(paragraph, content_area);
+
+    if has_scrollbar {
+        let mut sb_state = ScrollbarState::new(state.filtered.len()).position(state.selected_index);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(palette.border))
+            .thumb_style(Style::default().fg(palette.accent));
+        frame.render_stateful_widget(scrollbar, list_area, &mut sb_state);
+    }
+}
+
+fn render_column_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    palette: &ThemePalette,
+) {
+    let style = Style::default()
+        .fg(palette.text_muted)
+        .add_modifier(Modifier::BOLD);
+
+    let text = if state.stream_mode == StreamMode::AdbCommand {
+        match &state.adb_cmd_last {
+            Some(cmd) if state.adb_cmd_running => format!("   ADB SHELL OUTPUT — {cmd} (running…)"),
+            Some(cmd) => format!("   ADB SHELL OUTPUT — {cmd}"),
+            None => "   ADB SHELL OUTPUT".to_owned(),
+        }
+    } else {
+        let bm_pad = if state.bookmarks.is_empty() { "" } else { " " };
+        let delta_col = if state.relative_time {
+            "   DELTA "
+        } else {
+            ""
+        };
+        format!(
+            "  {bm_pad}{delta_col}{:<12} {:>5}  LVL  {:<width$}  MESSAGE",
+            "TIME",
+            "PID",
+            "TAG",
+            width = TAG_COL_WIDTH
+        )
+    };
+
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,10 +487,13 @@ fn format_log_line(
     is_cursor: bool,
     is_selected: bool,
     is_bookmarked: bool,
+    any_bookmarks: bool,
     repeat_count: u32,
     delta_str: Option<&str>,
     match_spans: &[(usize, usize)],
     h_scroll: usize,
+    show_tid: bool,
+    max_width: Option<usize>,
     palette: &ThemePalette,
 ) -> Line<'static> {
     let row_bg = if is_cursor {
@@ -458,9 +504,9 @@ fn format_log_line(
 
     let mut spans: Vec<Span<'static>> = Vec::new();
 
-    // Pinned gutter: cursor, multi-select, bookmark
+    // Pinned left accent bar + multi-select + optional bookmark slot
     spans.push(Span::styled(
-        if is_cursor { ">" } else { " " },
+        if is_cursor { "▎" } else { " " },
         row_bg.fg(palette.accent).add_modifier(Modifier::BOLD),
     ));
     spans.push(Span::styled(
@@ -469,9 +515,9 @@ fn format_log_line(
             .fg(palette.multiselect_fg)
             .add_modifier(Modifier::BOLD),
     ));
-    if is_bookmarked {
+    if any_bookmarks {
         spans.push(Span::styled(
-            "B",
+            if is_bookmarked { "B" } else { " " },
             row_bg.fg(palette.bookmark_fg).add_modifier(Modifier::BOLD),
         ));
     }
@@ -486,57 +532,95 @@ fn format_log_line(
         ));
     }
 
-    // Relative time-delta column (Alt-T)
-    if let Some(delta) = delta_str {
-        spans.push(Span::styled(
-            format!("{delta:>8} "),
-            row_bg.fg(palette.delta_fg),
-        ));
-    }
-
     let muted_fg = if is_cursor {
-        palette.text_primary
+        palette.text_secondary
     } else {
         palette.text_muted
     };
 
     // Structured logcat line vs raw unstructured line
     if entry.timestamp.is_some() || !entry.tag.is_empty() || entry.level != LogLevel::Unknown {
-        if let Some(ref ts) = entry.timestamp {
-            spans.push(Span::styled(format!("{ts} "), row_bg.fg(muted_fg)));
-        }
+        if entry.is_continuation && !show_tid {
+            // Structured stack-trace continuation: indent cleanly right under MESSAGE column!
+            let delta_pad = if delta_str.is_some() { 9 } else { 0 };
+            // TIME(12) + " "(1) + PID(5) + " "(1) + LVL(3) + "  "(2) + TAG(20) = 44
+            let indent_cols = delta_pad + 12 + 1 + 5 + 1 + 3 + 2 + TAG_COL_WIDTH;
+            spans.push(Span::styled(" ".repeat(indent_cols), row_bg));
+            spans.push(Span::styled("│ ", row_bg.fg(palette.border)));
+        } else {
+            if let Some(delta) = delta_str {
+                spans.push(Span::styled(
+                    format!("{delta:>8} "),
+                    row_bg.fg(palette.delta_fg),
+                ));
+            }
 
-        if let (Some(pid), Some(tid)) = (entry.pid, entry.tid) {
+            // Compact HH:MM:SS.mmm timestamp (strip redundant MM-DD prefix on main rows)
+            if let Some(ref ts) = entry.timestamp {
+                let display_ts = if show_tid {
+                    ts.as_str()
+                } else {
+                    compact_timestamp(ts)
+                };
+                spans.push(Span::styled(
+                    format!("{display_ts:<12} "),
+                    row_bg.fg(muted_fg),
+                ));
+            } else {
+                spans.push(Span::styled("             ", row_bg));
+            }
+
+            if show_tid {
+                match (entry.pid, entry.tid) {
+                    (Some(pid), Some(tid)) => {
+                        spans.push(Span::styled(
+                            format!("{pid:>5} {tid:>5} "),
+                            row_bg.fg(muted_fg),
+                        ));
+                    }
+                    (Some(pid), None) => {
+                        spans.push(Span::styled(
+                            format!("{pid:>5}       "),
+                            row_bg.fg(muted_fg),
+                        ));
+                    }
+                    _ => {
+                        spans.push(Span::styled("            ", row_bg));
+                    }
+                }
+            } else if let Some(pid) = entry.pid {
+                spans.push(Span::styled(format!("{pid:>5} "), row_bg.fg(muted_fg)));
+            } else {
+                spans.push(Span::styled("      ", row_bg));
+            }
+
+            // Colored Level Pill (` E `, ` W `, ` I `, ` D `, ` V `)
+            let level_style = palette.level_badge_style(entry.level, is_cursor);
             spans.push(Span::styled(
-                format!("{pid:>5} {tid:>5} "),
-                row_bg.fg(muted_fg),
+                format!(" {} ", entry.level.as_char()),
+                level_style,
             ));
-        } else if let Some(pid) = entry.pid {
-            spans.push(Span::styled(format!("{pid:>5} "), row_bg.fg(muted_fg)));
-        }
+            spans.push(Span::styled("  ", row_bg));
 
-        // Level badge (pinned)
-        let level_style = palette.level_badge_style(entry.level, is_cursor);
-        spans.push(Span::styled(
-            format!(" {} ", entry.level.as_char()),
-            level_style,
-        ));
-        spans.push(Span::styled(" ", row_bg));
-
-        if entry.is_continuation {
-            spans.push(Span::styled("↳ ", row_bg.fg(muted_fg)));
-        } else if !entry.tag.is_empty() {
+            // Fixed-width 20-char deterministic hash-colored Tag column (pidcat-style)
+            let tag_display = pad_or_truncate_tag(&entry.tag, TAG_COL_WIDTH);
+            let tag_fg = if entry.tag.is_empty() {
+                muted_fg
+            } else {
+                palette.tag_color(&entry.tag)
+            };
             spans.push(Span::styled(
-                format!("{}: ", entry.tag),
-                row_bg.fg(palette.tag_fg).add_modifier(if is_cursor {
+                tag_display,
+                row_bg.fg(tag_fg).add_modifier(if is_cursor {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
                 }),
             ));
+            spans.push(Span::styled("  ", row_bg));
         }
 
-        // Message body: ANSI-parsed, search-highlighted, and horizontally scrolled (bug #12: gutter stays pinned!)
+        // Message body: ANSI-parsed, search-highlighted, horizontally scrolled (gutter stays pinned!)
         let msg_base = palette.message_base_style(entry.level, is_cursor);
         let mut msg_spans = parse_ansi_line(&entry.message, msg_base);
         if !match_spans.is_empty() {
@@ -570,7 +654,96 @@ fn format_log_line(
         spans.extend(raw_spans);
     }
 
+    // Clean `…` clipping + full-width cursor background fill when non-wrapped
+    if let Some(width) = max_width {
+        spans = clip_spans_with_ellipsis(spans, width, row_bg.fg(palette.text_muted));
+        if is_cursor {
+            let used: usize = spans.iter().map(|s| s.content.width()).sum();
+            if used < width {
+                spans.push(Span::styled(" ".repeat(width - used), row_bg));
+            }
+        }
+    }
+
     Line::from(spans).style(row_bg)
+}
+
+/// Strips redundant `MM-DD ` or `YYYY-MM-DD ` date prefix, returning compact `HH:MM:SS.mmm`.
+pub fn compact_timestamp(ts: &str) -> &str {
+    ts.rsplit_once(' ').map(|(_, time)| time).unwrap_or(ts)
+}
+
+/// Truncates `s` to `max_cols` display columns with a trailing `…`, or right-pads with spaces.
+pub fn pad_or_truncate_tag(s: &str, max_cols: usize) -> String {
+    let truncated = truncate_with_ellipsis(s, max_cols);
+    let w = truncated.width();
+    if w < max_cols {
+        format!("{truncated}{}", " ".repeat(max_cols - w))
+    } else {
+        truncated
+    }
+}
+
+/// Truncates `s` to at most `max_cols` display columns, appending `…` if clipped.
+pub fn truncate_with_ellipsis(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if s.width() <= max_cols {
+        return s.to_owned();
+    }
+    if max_cols == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(1);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn clip_spans_with_ellipsis(
+    spans: Vec<Span<'static>>,
+    max_cols: usize,
+    ellipsis_style: Style,
+) -> Vec<Span<'static>> {
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let total: usize = spans.iter().map(|s| s.content.width()).sum();
+    if total <= max_cols {
+        return spans;
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        if used >= budget {
+            break;
+        }
+        let mut piece = String::new();
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(1);
+            if used + w > budget {
+                break;
+            }
+            piece.push(ch);
+            used += w;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, span.style));
+        }
+    }
+    out.push(Span::styled("…", ellipsis_style));
+    out
 }
 
 /// Formats a millisecond delta into a compact human-readable string (`+12ms`, `+1.4s`, `+2m05s`).
@@ -615,15 +788,20 @@ fn render_preview_pane(
     palette: &ThemePalette,
 ) {
     let title = match state.preview_mode {
-        PreviewMode::Hidden => return,
-        PreviewMode::Instructions => " Help & Query Syntax (F7 | Ctrl-P toggle) ",
-        PreviewMode::CurrentStreamContext => " Stream Context (F9 | Shift-↑/↓ scroll) ",
-        PreviewMode::VerboseContext => " Verbose Context (F10 | Shift-↑/↓ scroll) ",
+        PreviewMode::Hidden | PreviewMode::Instructions => return,
+        PreviewMode::CurrentStreamContext => {
+            " F9 Context (Current Stream) — Shift-↑/↓ scroll · Ctrl-P close "
+        }
+        PreviewMode::VerboseContext => {
+            " F10 Context (Verbose) — Shift-↑/↓ scroll · Ctrl-P close "
+        }
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.border))
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.border_focus))
+        .style(Style::default().bg(palette.panel_bg))
         .title(Span::styled(
             title,
             Style::default()
@@ -638,130 +816,164 @@ fn render_preview_pane(
         return;
     }
 
-    match state.preview_mode {
-        PreviewMode::Hidden => {}
-        PreviewMode::Instructions => {
-            let lines = help_content_lines(palette);
-            let max_scroll = lines.len().saturating_sub(inner.height as usize);
-            let scroll = state.preview_scroll_offset.unwrap_or(0).min(max_scroll);
-            state.last_preview_scroll.set(scroll);
-            let p = Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll as u16, 0));
-            frame.render_widget(p, inner);
+    let Some(target_id) = state.selected_entry_id() else {
+        let p = Paragraph::new(Line::from(Span::styled(
+            "  Select a log line to inspect surrounding context.",
+            Style::default().fg(palette.text_muted),
+        )));
+        frame.render_widget(p, inner);
+        return;
+    };
+
+    let stream_filter = if state.preview_mode == PreviewMode::CurrentStreamContext {
+        Some(state.stream_mode)
+    } else {
+        None
+    };
+
+    let window = state
+        .active_store()
+        .context_window(target_id, state.context_radius, stream_filter);
+
+    if window.is_empty() {
+        let p = Paragraph::new(Line::from(Span::styled(
+            "  No context available for selected entry.",
+            Style::default().fg(palette.text_muted),
+        )));
+        frame.render_widget(p, inner);
+        return;
+    }
+
+    let has_scrollbar = inner.width >= 20 && window.len() > inner.height as usize;
+    let content_area = if has_scrollbar {
+        Rect {
+            width: inner.width.saturating_sub(1),
+            ..inner
         }
-        PreviewMode::CurrentStreamContext | PreviewMode::VerboseContext => {
-            let Some(target_id) = state.selected_entry_id() else {
-                let p = Paragraph::new(Line::from(Span::styled(
-                    "Select a log line to inspect surrounding context.",
-                    Style::default().fg(palette.text_muted),
-                )));
-                frame.render_widget(p, inner);
-                return;
-            };
+    } else {
+        inner
+    };
 
-            let stream_filter = if state.preview_mode == PreviewMode::CurrentStreamContext {
-                Some(state.stream_mode)
-            } else {
-                None
-            };
+    let target_pos = window.iter().position(|e| e.id == target_id).unwrap_or(0);
+    let any_bookmarks = !state.bookmarks.is_empty();
+    let lines: Vec<Line<'static>> = window
+        .iter()
+        .map(|entry| {
+            let is_target = entry.id == target_id;
+            let is_bm = state.bookmarks.contains(&entry.id);
+            format_log_line(
+                entry,
+                is_target,
+                false,
+                is_bm,
+                any_bookmarks,
+                1,
+                None,
+                &[],
+                0,
+                true, // full timestamp + PID + TID in context preview
+                Some(content_area.width as usize),
+                palette,
+            )
+        })
+        .collect();
 
-            let window =
-                state
-                    .active_store()
-                    .context_window(target_id, state.context_radius, stream_filter);
+    let visible = content_area.height as usize;
+    let default_center = target_pos.saturating_sub(visible / 2);
+    let max_scroll = lines.len().saturating_sub(visible);
+    let scroll = match state.preview_scroll_offset {
+        None => default_center.min(max_scroll),
+        Some(explicit) => explicit.min(max_scroll),
+    };
+    state.last_preview_scroll.set(scroll);
 
-            if window.is_empty() {
-                let p = Paragraph::new(Line::from(Span::styled(
-                    "No context available for selected entry.",
-                    Style::default().fg(palette.text_muted),
-                )));
-                frame.render_widget(p, inner);
-                return;
-            }
+    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), content_area);
 
-            let target_pos = window
-                .iter()
-                .position(|e| e.id == target_id)
-                .unwrap_or(0);
-            let lines: Vec<Line<'static>> = window
-                .iter()
-                .map(|entry| {
-                    let is_target = entry.id == target_id;
-                    let is_bm = state.bookmarks.contains(&entry.id);
-                    format_log_line(entry, is_target, false, is_bm, 1, None, &[], 0, palette)
-                })
-                .collect();
-
-            let visible = inner.height as usize;
-            let default_center = target_pos.saturating_sub(visible / 2);
-            let max_scroll = lines.len().saturating_sub(visible);
-            // Bug #2: explicit Option<usize> scroll offset; None auto-centers on target_pos.
-            let scroll = match state.preview_scroll_offset {
-                None => default_center.min(max_scroll),
-                Some(explicit) => explicit.min(max_scroll),
-            };
-            state.last_preview_scroll.set(scroll);
-
-            let p = Paragraph::new(lines).scroll((scroll as u16, 0));
-            frame.render_widget(p, inner);
-        }
+    if has_scrollbar {
+        let mut sb_state = ScrollbarState::new(window.len()).position(scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(palette.border))
+            .thumb_style(Style::default().fg(palette.accent));
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
     }
 }
 
-fn render_toast(frame: &mut Frame<'_>, area: Rect, toast: &Toast, palette: &ThemePalette) {
-    let (prefix, color) = match toast.level {
-        ToastLevel::Info => ("[INFO] ", palette.toast_info),
-        ToastLevel::Success => ("[OK] ", palette.toast_success),
-        ToastLevel::Warning => ("[WARN] ", palette.toast_warn),
-        ToastLevel::Error => ("[ERR] ", palette.toast_error),
-    };
-    let line = Line::from(vec![
-        Span::styled(
-            prefix,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(toast.message.clone(), Style::default().fg(color)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
-}
-
-fn render_query_bar(
+fn render_search_bar(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let prompt = "> ";
-    let hint = " ? help | F5 dev | F8 stats | Alt-P presets ";
-    let prompt_width = prompt.len();
+    let bg = Style::default().bg(palette.surface_bg);
+    let prompt = " ❯ ";
+    let prompt_width = prompt.width();
     let total_width = area.width as usize;
-    let avail_for_query = total_width.saturating_sub(prompt_width).max(1);
 
-    // Bug #14: horizontally scroll the query bar around `state.query_cursor` when query > width.
+    let toast_opt = effective_toast(state);
+    let toast_span: Option<Span<'static>> = toast_opt.map(|t| {
+        let (icon, color) = match t.level {
+            ToastLevel::Info => ("ℹ ", palette.toast_info),
+            ToastLevel::Success => ("✓ ", palette.toast_success),
+            ToastLevel::Warning => ("⚠ ", palette.toast_warn),
+            ToastLevel::Error => ("✗ ", palette.toast_error),
+        };
+        Span::styled(
+            format!(" {icon}{} ", t.message),
+            Style::default()
+                .bg(palette.pill_bg)
+                .fg(color)
+                .add_modifier(Modifier::BOLD),
+        )
+    });
+
+    let toast_width = toast_span
+        .as_ref()
+        .map(|s| s.content.width() + 2)
+        .unwrap_or(0);
+    let avail_for_query = total_width
+        .saturating_sub(prompt_width)
+        .saturating_sub(if total_width > toast_width + 20 {
+            toast_width
+        } else {
+            0
+        })
+        .max(1);
+
     let (visible_query, cursor_col) =
         slice_query_window(&state.query, state.query_cursor, avail_for_query);
-    let visible_width = UnicodeWidthStr::width(visible_query.as_str());
 
-    let mut spans = vec![
-        Span::styled(
-            prompt,
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(visible_query, Style::default().fg(palette.text_primary)),
-    ];
+    let mut spans = vec![Span::styled(
+        prompt,
+        bg.fg(palette.accent).add_modifier(Modifier::BOLD),
+    )];
 
-    let used = prompt_width + visible_width;
-    let hint_width = hint.len();
-    if total_width > used + hint_width + 2 {
-        let pad = total_width - used - hint_width;
-        spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(hint, Style::default().fg(palette.text_muted)));
+    let text_width = if state.query.is_empty() {
+        let placeholder = "Filter logs… (tag:Foo pid:123 !noise /regex/)";
+        let clipped = truncate_with_ellipsis(placeholder, avail_for_query);
+        let w = clipped.width();
+        spans.push(Span::styled(clipped, bg.fg(palette.text_muted)));
+        w
+    } else {
+        let w = visible_query.width();
+        spans.push(Span::styled(visible_query, bg.fg(palette.text_primary)));
+        w
+    };
+
+    if let Some(t_span) = toast_span {
+        let used = prompt_width + text_width;
+        let tw = t_span.content.width();
+        if total_width > used + tw + 1 {
+            let pad = total_width - used - tw;
+            spans.push(Span::styled(" ".repeat(pad), bg));
+            spans.push(t_span);
+        }
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bg), area);
 
     if state.active_modal == ActiveModal::None && area.width > prompt_width as u16 {
         let cursor_x = area
@@ -770,6 +982,39 @@ fn render_query_bar(
             .min(area.x + area.width.saturating_sub(1));
         frame.set_cursor_position((cursor_x, area.y));
     }
+}
+
+fn render_footer_hints(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette) {
+    let hints = [
+        ("F1-F4", "Level"),
+        ("F5", "Device"),
+        ("F6", "Shell"),
+        ("F8", "Stats"),
+        ("F9", "Context"),
+        ("Ctrl-U", "Unique"),
+        ("Alt-W", "Wrap"),
+        ("?", "Help"),
+        ("Esc", "Quit"),
+    ];
+
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (i, (k, desc)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            *k,
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {desc}"),
+            Style::default().fg(palette.text_muted),
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// Computes the horizontally scrolled slice of `query` visible inside `max_cols` columns,
@@ -783,7 +1028,6 @@ pub fn slice_query_window(query: &str, cursor_char_idx: usize, max_cols: usize) 
         return (query.to_owned(), cursor_cols);
     }
 
-    // Keep cursor visible near the right edge of the window with 1-cell margin.
     let target_budget = max_cols.saturating_sub(1).max(1);
     let mut start = cursor;
     let mut cols_before = 0usize;
@@ -810,24 +1054,32 @@ pub fn slice_query_window(query: &str, cursor_char_idx: usize, max_cols: usize) 
     (visible, cols_before)
 }
 
+fn modal_block<'a>(title: &'a str, border_color: ratatui::style::Color, palette: &ThemePalette) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(palette.panel_bg))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(palette.title)
+                .add_modifier(Modifier::BOLD),
+        ))
+}
+
 fn render_device_picker_modal(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let popup = centered_rect(70, 60, area);
+    let desired_h = (state.devices.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
+    let popup = centered_rect_fixed_height(72, desired_h.max(7), area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.accent))
-        .title(Span::styled(
-            " Select ADB Device (F5) ",
-            Style::default()
-                .fg(palette.title)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(" Select ADB Device (F5) ", palette.border_focus, palette);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -866,18 +1118,21 @@ fn render_device_picker_modal(
 
             lines.push(Line::from(vec![
                 Span::styled(
-                    if is_selected { "> " } else { "  " },
+                    if is_selected { "▎ " } else { "  " },
                     row_style.fg(palette.accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{:<22} ", dev.serial),
+                    format!("{:<22} ", truncate_with_ellipsis(&dev.serial, 22)),
                     row_style.add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{:<12} ", dev.state.as_str()),
                     row_style.fg(state_color),
                 ),
-                Span::styled(format!("model:{model:<16} sdk:{sdk}"), row_style),
+                Span::styled(
+                    format!("model:{:<16} sdk:{sdk}", truncate_with_ellipsis(model, 16)),
+                    row_style,
+                ),
                 Span::styled(active_marker, row_style.fg(palette.level_info)),
             ]));
         }
@@ -885,7 +1140,7 @@ fn render_device_picker_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ navigate | Enter connect | r refresh | Esc close",
+        "↑/↓ Navigate · Enter Connect · r Refresh · Esc Close",
         Style::default().fg(palette.text_muted),
     )));
 
@@ -898,18 +1153,10 @@ fn render_history_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let popup = centered_rect(70, 60, area);
+    let popup = centered_rect(72, 60, area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.accent))
-        .title(Span::styled(
-            " Query History (Ctrl-R) ",
-            Style::default()
-                .fg(palette.title)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(" Query History (Ctrl-R) ", palette.border_focus, palette);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -957,7 +1204,7 @@ fn render_history_modal(
                 Style::default().fg(palette.text_primary)
             };
             lines.push(Line::from(Span::styled(
-                format!("{} {item}", if is_selected { ">" } else { " " }),
+                format!("{} {item}", if is_selected { "▎" } else { " " }),
                 style,
             )));
         }
@@ -965,7 +1212,7 @@ fn render_history_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Type to filter | ↑/↓ navigate | Enter load | Esc close",
+        "Type to filter · ↑/↓ Navigate · Enter Load · Esc Close",
         Style::default().fg(palette.text_muted),
     )));
 
@@ -978,18 +1225,10 @@ fn render_adb_command_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let popup = centered_rect(72, 30, area);
+    let popup = centered_rect_fixed_height(74, 8, area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.repeat_badge_fg))
-        .title(Span::styled(
-            " ADB Shell Command (F6) ",
-            Style::default()
-                .fg(palette.repeat_badge_fg)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(" ADB Shell Command (F6) ", palette.repeat_badge_fg, palette);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -997,7 +1236,8 @@ fn render_adb_command_modal(
         return;
     }
 
-    let prompt = "adb shell> ";
+    let prompt = "adb shell ❯ ";
+    let prompt_w = prompt.width();
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -1013,7 +1253,7 @@ fn render_adb_command_modal(
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "Enter: run command | Ctrl-H: fetch command help | Esc: cancel",
+            "Enter Run · Ctrl-H Fetch --help · Esc Cancel",
             Style::default().fg(palette.text_muted),
         )),
         Line::from(Span::styled(
@@ -1024,7 +1264,7 @@ fn render_adb_command_modal(
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 
-    if inner.width > prompt.len() as u16 {
+    if inner.width > prompt_w as u16 {
         let prefix: String = state
             .adb_cmd_input
             .chars()
@@ -1032,10 +1272,18 @@ fn render_adb_command_modal(
             .collect();
         let x = inner
             .x
-            .saturating_add((prompt.len() + UnicodeWidthStr::width(prefix.as_str())) as u16)
+            .saturating_add((prompt_w + prefix.width()) as u16)
             .min(inner.x + inner.width.saturating_sub(1));
         frame.set_cursor_position((x, inner.y));
     }
+}
+
+/// Renders an inline Unicode proportion bar (`████░░░░`).
+fn proportion_bar(ratio: f64, width: usize) -> String {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let filled = (clamped * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
 fn render_stats_modal(
@@ -1044,18 +1292,24 @@ fn render_stats_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let popup = centered_rect(76, 75, area);
+    let stats = state.active_store().stats(15);
+    let tags = if state.stats_top_tags.is_empty() {
+        &stats.top_tags
+    } else {
+        &state.stats_top_tags
+    };
+
+    // Tightened height so there are zero dead blank rows at the bottom!
+    let shown_tags = tags.len().clamp(1, 12);
+    let desired_h = (shown_tags + 11).min(area.height.saturating_sub(2) as usize) as u16;
+    let popup = centered_rect_fixed_height(78, desired_h.max(10), area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.accent))
-        .title(Span::styled(
-            " Live Stats & Noisy-Tag Inspector (F8) ",
-            Style::default()
-                .fg(palette.title)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(
+        " Live Stats & Noisy-Tag Inspector (F8) ",
+        palette.border_focus,
+        palette,
+    );
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1063,7 +1317,6 @@ fn render_stats_modal(
         return;
     }
 
-    let stats = state.active_store().stats(15);
     let pct = if stats.max_lines > 0 {
         (stats.total as f64 / stats.max_lines as f64) * 100.0
     } else {
@@ -1080,14 +1333,14 @@ fn render_stats_modal(
                     .fg(palette.text_primary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  |  Rate: ", Style::default().fg(palette.text_muted)),
+            Span::styled("  ·  Rate: ", Style::default().fg(palette.text_muted)),
             Span::styled(
                 format!("{rate:.1} lines/s"),
                 Style::default()
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  |  Unique: ", Style::default().fg(palette.text_muted)),
+            Span::styled("  ·  Unique: ", Style::default().fg(palette.text_muted)),
             Span::styled(
                 format!("{}", stats.unique_templates),
                 Style::default()
@@ -1095,56 +1348,54 @@ fn render_stats_modal(
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(vec![
-            Span::styled("Levels: ", Style::default().fg(palette.text_muted)),
-            Span::styled(
-                format!("F:{} ", stats.level_counts[LogLevel::Fatal.index()]),
-                Style::default()
-                    .fg(palette.level_error)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("E:{} ", stats.level_counts[LogLevel::Error.index()]),
-                Style::default()
-                    .fg(palette.level_error)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("W:{} ", stats.level_counts[LogLevel::Warning.index()]),
-                Style::default()
-                    .fg(palette.level_warn)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("I:{} ", stats.level_counts[LogLevel::Info.index()]),
-                Style::default().fg(palette.level_info),
-            ),
-            Span::styled(
-                format!("D:{} ", stats.level_counts[LogLevel::Debug.index()]),
-                Style::default().fg(palette.level_debug),
-            ),
-            Span::styled(
-                format!("V:{}", stats.level_counts[LogLevel::Verbose.index()]),
-                Style::default().fg(palette.level_verbose),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
-            Style::default().fg(palette.border),
-        )),
-        Line::from(Span::styled(
-            "Top Noisy Tags:",
-            Style::default()
-                .fg(palette.title)
-                .add_modifier(Modifier::BOLD),
-        )),
+        Line::from(""),
     ];
 
-    let tags = if state.stats_top_tags.is_empty() {
-        &stats.top_tags
-    } else {
-        &state.stats_top_tags
-    };
+    // 2-row compact level breakdown with Unicode proportion bars
+    let total_f = stats.total.max(1) as f64;
+    let level_pairs = [
+        (
+            ("F", LogLevel::Fatal, palette.level_error),
+            ("E", LogLevel::Error, palette.level_error),
+            ("W", LogLevel::Warning, palette.level_warn),
+        ),
+        (
+            ("I", LogLevel::Info, palette.level_info),
+            ("D", LogLevel::Debug, palette.level_debug),
+            ("V", LogLevel::Verbose, palette.level_verbose),
+        ),
+    ];
+    for (a, b, c) in level_pairs {
+        let mut row = Vec::new();
+        for (idx, (lbl, lvl, col)) in [a, b, c].into_iter().enumerate() {
+            if idx > 0 {
+                row.push(Span::raw("   "));
+            }
+            let cnt = stats.level_counts[lvl.index()];
+            let bar = proportion_bar(cnt as f64 / total_f, 8);
+            row.push(Span::styled(
+                format!("{lbl} "),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ));
+            row.push(Span::styled(bar, Style::default().fg(col)));
+            row.push(Span::styled(
+                format!(" {:>5}", cnt),
+                Style::default().fg(palette.text_secondary),
+            ));
+        }
+        lines.push(Line::from(row));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner.width as usize),
+        Style::default().fg(palette.border),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Top Noisy Tags:",
+        Style::default()
+            .fg(palette.title)
+            .add_modifier(Modifier::BOLD),
+    )));
 
     if tags.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1152,7 +1403,8 @@ fn render_stats_modal(
             Style::default().fg(palette.text_muted),
         )));
     } else {
-        let max_items = inner.height.saturating_sub(6) as usize;
+        let max_items = inner.height.saturating_sub(8) as usize;
+        let max_count = tags.first().map(|t| t.count).unwrap_or(1).max(1) as f64;
         for (idx, stat) in tags.iter().take(max_items.max(1)).enumerate() {
             let is_selected = idx == state.stats_modal_index;
             let style = if is_selected {
@@ -1163,25 +1415,24 @@ fn render_stats_modal(
             } else {
                 Style::default().fg(palette.text_primary)
             };
-            let share = if stats.total > 0 {
-                (stat.count as f64 / stats.total as f64) * 100.0
-            } else {
-                0.0
-            };
+            let share = (stat.count as f64 / total_f) * 100.0;
+            let bar = proportion_bar(stat.count as f64 / max_count, 12);
+            let tag_padded = pad_or_truncate_tag(&stat.tag, STATS_TAG_WIDTH);
+            let tag_col = palette.tag_color(&stat.tag);
+
             lines.push(Line::from(vec![
-                Span::styled(
-                    if is_selected { "> " } else { "  " },
-                    style.fg(palette.accent),
-                ),
-                Span::styled(format!("{:<28} ", stat.tag), style.fg(palette.tag_fg)),
-                Span::styled(format!("{:>7} ({share:>5.1}%)", stat.count), style),
+                Span::styled(if is_selected { "▎ " } else { "  " }, style.fg(palette.accent)),
+                Span::styled(tag_padded, style.fg(tag_col)),
+                Span::styled("  ", style),
+                Span::styled(bar, style.fg(tag_col)),
+                Span::styled(format!(" {:>6} ({share:>4.1}%)", stat.count), style),
             ]));
         }
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ select tag | Enter +tag:name | ! or d !tag:name | Esc close",
+        "↑/↓ Navigate · Enter +tag:name · ! or d !tag:name · Esc Close",
         Style::default().fg(palette.text_muted),
     )));
 
@@ -1194,18 +1445,11 @@ fn render_presets_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let popup = centered_rect(76, 65, area);
+    let desired_h = (state.presets.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
+    let popup = centered_rect_fixed_height(78, desired_h.max(7), area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.accent))
-        .title(Span::styled(
-            " Filter Presets (Alt-P) ",
-            Style::default()
-                .fg(palette.title)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(" Filter Presets (Alt-P) ", palette.border_focus, palette);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1234,11 +1478,11 @@ fn render_presets_modal(
             let desc = preset.description.as_deref().unwrap_or("");
             lines.push(Line::from(vec![
                 Span::styled(
-                    if is_selected { "> " } else { "  " },
+                    if is_selected { "▎ " } else { "  " },
                     row_style.fg(palette.accent),
                 ),
                 Span::styled(
-                    format!("{:<14} ", preset.name),
+                    format!("{:<12} ", truncate_with_ellipsis(&preset.name, 12)),
                     row_style.fg(palette.level_warn),
                 ),
                 Span::styled(
@@ -1252,7 +1496,7 @@ fn render_presets_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ navigate | Enter apply preset | Esc close",
+        "↑/↓ Navigate · Enter Apply Preset · Esc Close",
         Style::default().fg(palette.text_muted),
     )));
 
@@ -1265,18 +1509,14 @@ fn render_help_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let popup = centered_rect(80, 82, area);
+    let popup = centered_rect(86, 80, area);
     frame.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.accent))
-        .title(Span::styled(
-            " purr Keybindings & Query Syntax (? / Esc to close) ",
-            Style::default()
-                .fg(palette.title)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = modal_block(
+        " purr Keybindings & Query Syntax (? / F7) ",
+        palette.border_focus,
+        palette,
+    );
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1284,17 +1524,51 @@ fn render_help_modal(
         return;
     }
 
-    let lines = help_content_lines(palette);
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
-    let scroll = state.help_scroll.min(max_scroll) as u16;
+    // Reserve 1 bottom row for modal hint
+    let vchunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
 
-    let p = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
-    frame.render_widget(p, inner);
+    let (left_lines, right_lines) = help_columns(palette);
+    if vchunks[0].width >= 76 {
+        // Crisp 2-column aligned layout — zero ugly mid-sentence wraps!
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(vchunks[0]);
+
+        let max_scroll = left_lines
+            .len()
+            .max(right_lines.len())
+            .saturating_sub(cols[0].height as usize);
+        let scroll = state.help_scroll.min(max_scroll) as u16;
+        frame.render_widget(Paragraph::new(left_lines).scroll((scroll, 0)), cols[0]);
+        frame.render_widget(Paragraph::new(right_lines).scroll((scroll, 0)), cols[1]);
+    } else {
+        let mut combined = left_lines;
+        combined.push(Line::from(""));
+        combined.extend(right_lines);
+        let max_scroll = combined.len().saturating_sub(vchunks[0].height as usize);
+        let scroll = state.help_scroll.min(max_scroll) as u16;
+        frame.render_widget(
+            Paragraph::new(combined)
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            vchunks[0],
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "↑/↓ Scroll · Esc / ? Close",
+            Style::default().fg(palette.text_muted),
+        ))),
+        vchunks[1],
+    );
 }
 
-fn help_content_lines(palette: &ThemePalette) -> Vec<Line<'static>> {
+fn help_columns(palette: &ThemePalette) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     let title_color = palette.title;
     let key_color = palette.level_warn;
     let text_color = palette.text_primary;
@@ -1310,55 +1584,61 @@ fn help_content_lines(palette: &ThemePalette) -> Vec<Line<'static>> {
     let item = move |key: &'static str, desc: &'static str| {
         Line::from(vec![
             Span::styled(
-                format!("{key:<16}"),
+                format!("{key:<15}"),
                 Style::default().fg(key_color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(desc, Style::default().fg(text_color)),
         ])
     };
 
-    vec![
+    let left = vec![
         heading("Query Syntax"),
-        item("term", "Fuzzy match (nucleo-matcher)"),
-        item("'exact / \"...\"", "Exact substring / phrase match"),
+        item("term", "Fuzzy match (nucleo)"),
+        item("'exact / \"...\"", "Exact substring / phrase"),
         item("tag:Name", "Filter by logcat tag"),
-        item("pid:1234", "Filter by process ID (also tid:5678)"),
-        item("level:E | >=W", "Filter by log level (V/D/I/W/E/F)"),
-        item("!term", "Negate any clause (!tag:Noisy)"),
-        item("/regex/i", "Regular expression match"),
+        item("pid: / tid:", "Filter by PID or TID"),
+        item("level:E | >=W", "Minimum log level"),
+        item("!clause", "Negate (!tag:Noisy)"),
+        item("/regex/i", "Regular expression"),
         Line::from(""),
-        heading("Streams, Modals & Views"),
-        item("F1 / F2 / F3", "Error / Warning / Info stream"),
-        item("F4 / Alt-D", "Verbose stream / Toggle level:debug"),
-        item("F5", "Device serial picker modal"),
-        item("F6", "ADB shell command mode (Ctrl-H help)"),
-        item("F7 / ?", "Keybindings & query syntax help"),
-        item("F8", "Live Stats & Noisy-Tag Inspector"),
-        item("F9 / F10", "Context preview (current / verbose)"),
-        item("Ctrl-P / Alt-P", "Toggle preview pane / Filter Presets"),
+        heading("Streams & Views"),
+        item("F1 / F2", "Error / Warning stream"),
+        item("F3 / F4", "Info / Verbose stream"),
+        item("Alt-D", "Toggle level:debug"),
+        item("F5", "Device picker modal"),
+        item("F6", "ADB shell (Ctrl-H help)"),
+        item("F7 / ?", "This help overlay"),
+        item("F8", "Live Stats & Top Tags"),
+        item("F9 / F10", "Bottom context preview"),
+        item("Ctrl-P", "Toggle context preview"),
+    ];
+
+    let right = vec![
+        heading("Navigation & Display"),
+        item("Ctrl-S", "Toggle scroll lock"),
+        item("Ctrl-F", "Jump to selected line"),
+        item("Ctrl-J / U", "Sort / Unique Mode"),
+        item("Ctrl-B", "Toggle line bookmark"),
+        item("Alt-[ / Alt-]", "Prev / Next bookmark"),
+        item("Alt-E / A-S-E", "Next / Prev Error/Fatal"),
+        item("Alt-W / Alt-T", "Line wrap / Delta ΔT"),
+        item("Alt-C / Alt-M", "Cycle theme / Mouse"),
+        item("Alt-P", "Filter presets modal"),
+        item("Shift-↑/↓", "Scroll context preview"),
+        item("Shift-←/→", "Horizontal scroll body"),
         Line::from(""),
-        heading("Navigation, Bookmarks & Display"),
-        item("Ctrl-S / Ctrl-F", "Toggle scroll lock / Jump to line"),
-        item("Ctrl-J / Ctrl-U", "Toggle sort / Toggle Unique Mode"),
-        item("Ctrl-B", "Toggle bookmark on current line"),
-        item("Alt-[ / Alt-]", "Previous / Next bookmarked line"),
-        item("Alt-E / A-S-E", "Next / Previous Error or Fatal line"),
-        item("Alt-W / Alt-T", "Toggle line wrap / Relative time ΔT"),
-        item("Alt-C / Alt-M", "Cycle color theme / Toggle mouse"),
-        item("Shift-↑/↓/←/→", "Scroll preview / Horizontal scroll"),
-        Line::from(""),
-        heading("Filtering, History & Actions"),
-        item("Ctrl-Alt-S / D", "Add tag / Toggle negated tag"),
-        item("Ctrl-T / C-A-T", "Trim logs to timestamp / Untrim"),
+        heading("Filtering & Actions"),
+        item("Ctrl-Alt-S / D", "+tag / Toggle !tag"),
+        item("Ctrl-T / C-A-T", "Trim to line / Untrim"),
         item("Ctrl-R", "Query history modal"),
-        item("Alt-Shift-↑/↓", "Cycle query history inline"),
-        item("Tab / Ctrl-Y", "Multi-select line / Copy to clipboard"),
-        item("Ctrl-V", "Open in $EDITOR (at cursor line)"),
-        item("Ctrl-E / C-A-E", "Export logs / Export JSONL"),
-        item("Ctrl-W", "Wipe device logcat & clear buffer"),
-        item("Ctrl-\\", "Copy device info & capture bugreport"),
-        item("Esc / Ctrl-C", "Close modal or quit"),
-    ]
+        item("Alt-Shift-↑/↓", "Cycle history inline"),
+        item("Tab / Ctrl-Y", "Multi-select / Copy"),
+        item("Ctrl-V", "Open in $EDITOR"),
+        item("Ctrl-E / C-A-E", "Export / Export JSONL"),
+        item("Ctrl-W / \\", "Wipe logcat / Bugreport"),
+    ];
+
+    (left, right)
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1368,6 +1648,28 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_y) / 2),
             Constraint::Percentage(percent_y),
             Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn centered_rect_fixed_height(percent_x: u16, height: u16, area: Rect) -> Rect {
+    let h = height.min(area.height);
+    let top_pad = area.height.saturating_sub(h) / 2;
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(top_pad),
+            Constraint::Length(h),
+            Constraint::Min(0),
         ])
         .split(area);
 

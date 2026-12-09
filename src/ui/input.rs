@@ -417,9 +417,8 @@ fn handle_main_key(
             return Vec::new();
         }
         KeyCode::F(7) => {
-            state.preview_mode = PreviewMode::Instructions;
-            state.last_preview_mode = PreviewMode::Instructions;
-            state.preview_scroll_offset = Some(0);
+            state.active_modal = ActiveModal::Help;
+            state.help_scroll = 0;
             return Vec::new();
         }
         KeyCode::F(8) => {
@@ -646,10 +645,11 @@ fn handle_main_key(
         match key.code {
             KeyCode::Char('p' | 'P') => {
                 if state.preview_mode == PreviewMode::Hidden {
-                    let next = if state.last_preview_mode == PreviewMode::Hidden {
-                        PreviewMode::Instructions
-                    } else {
-                        state.last_preview_mode
+                    let next = match state.last_preview_mode {
+                        PreviewMode::Hidden | PreviewMode::Instructions => {
+                            PreviewMode::CurrentStreamContext
+                        }
+                        other => other,
                     };
                     state.preview_mode = next;
                 } else {
@@ -957,6 +957,10 @@ fn set_stream_mode(state: &mut AppState, mode: StreamMode) {
         state.prev_stream_mode = mode;
         state.filter_dirty = true;
         state.preview_scroll_offset = None;
+        state.set_toast(
+            Toast::info(format!("Stream: {}", mode.label())),
+            std::time::Duration::from_secs(2),
+        );
     }
 }
 

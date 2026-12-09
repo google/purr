@@ -618,6 +618,14 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                     needs_redraw = true;
                 }
 
+                // Animate braille spinner while waiting for initial logs or ADB command output
+                if state.active_store().is_empty() || state.adb_cmd_running {
+                    state.spinner_tick = state.spinner_tick.wrapping_add(1);
+                    if state.spinner_tick % 3 == 0 {
+                        needs_redraw = true;
+                    }
+                }
+
                 // Refresh live stats modal periodically while open
                 if state.active_modal == ActiveModal::Stats {
                     let stats = state.active_store().stats(15);
@@ -1007,16 +1015,20 @@ mod tests {
     #[test]
     fn renders_default_view_and_header_badges() {
         let state = make_state_with_sample_logs();
+        assert_eq!(state.preview_mode, PreviewMode::Hidden);
         let screen = render_to_string(&state, 120, 30);
-        assert!(screen.contains("=>"));
+        assert!(screen.contains("●"));
         assert!(screen.contains("emulator-5554"));
-        assert!(screen.contains("STREAM:VERBOSE"));
-        assert!(screen.contains("SORT:CHRONO"));
-        assert!(screen.contains("LOCK:OFF"));
-        assert!(screen.contains("UNIQ:OFF"));
+        assert!(screen.contains("F4 Verb"));
+        assert!(!screen.contains("LOCK:OFF"));
+        assert!(!screen.contains("UNIQ:OFF"));
+        assert!(screen.contains("TIME"));
+        assert!(screen.contains("TAG"));
+        assert!(screen.contains("MESSAGE"));
         assert!(screen.contains("ActivityManager"));
         assert!(screen.contains("CrashHandler"));
-        assert!(screen.contains("Help & Query Syntax"));
+        assert!(screen.contains("❯"));
+        assert!(screen.contains("F1-F4"));
     }
 
     #[test]
@@ -1041,18 +1053,22 @@ mod tests {
         assert!(adb.contains("ADB Shell Command"));
         assert!(adb.contains("dumpsys battery"));
 
-        state.active_modal = ActiveModal::Help;
+        // F7 opens clean 2-column Help modal
+        handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key_event(&mut state, key(KeyCode::F(7), KeyModifiers::NONE));
+        assert_eq!(state.active_modal, ActiveModal::Help);
         let help = render_to_string(&state, 100, 28);
         assert!(help.contains("Query Syntax"));
         assert!(help.contains("tag:Name"));
 
-        // Phase 2 modals: Stats (F8) and Presets (Alt-P)
+        // Phase 2 modals: Stats (F8) with proportion bars and Presets (Alt-P)
         handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
         handle_key_event(&mut state, key(KeyCode::F(8), KeyModifiers::NONE));
         assert_eq!(state.active_modal, ActiveModal::Stats);
         let stats_screen = render_to_string(&state, 100, 28);
         assert!(stats_screen.contains("Live Stats & Noisy-Tag Inspector"));
         assert!(stats_screen.contains("CrashHandler"));
+        assert!(stats_screen.contains('█'));
 
         handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
         handle_key_event(&mut state, key(KeyCode::Char('p'), KeyModifiers::ALT));
@@ -1061,15 +1077,15 @@ mod tests {
         assert!(presets_screen.contains("Filter Presets"));
         assert!(presets_screen.contains("crashes"));
 
-        // Preview modes F9 & F10
+        // Full-width bottom context previews (F9 & F10)
         state.active_modal = ActiveModal::None;
         state.preview_mode = PreviewMode::CurrentStreamContext;
         let f9 = render_to_string(&state, 120, 30);
-        assert!(f9.contains("Stream Context"));
+        assert!(f9.contains("F9 Context (Current Stream)"));
 
         state.preview_mode = PreviewMode::VerboseContext;
         let f10 = render_to_string(&state, 120, 30);
-        assert!(f10.contains("Verbose Context"));
+        assert!(f10.contains("F10 Context (Verbose)"));
     }
 
     #[test]
@@ -1081,7 +1097,7 @@ mod tests {
             state.selected_ids.insert(id);
         }
         let screen = render_to_string(&state, 120, 30);
-        assert!(screen.contains("UNIQ:ON"));
+        assert!(screen.contains("UNIQUE"));
         assert!(screen.contains("SEL:1"));
         assert!(screen.contains("[×2]"));
         assert!(screen.contains('*'));
@@ -1268,7 +1284,8 @@ mod tests {
         state.recompute_filter();
         assert!(state.filtered.is_empty());
 
-        // Narrow width (< 100) with preview open splits vertically; last_log_viewport_height must match
+        // Bottom preview split reduces log viewport height; last_log_viewport_height must match
+        state.preview_mode = PreviewMode::CurrentStreamContext;
         let _ = render_to_string(&state, 80, 20);
         assert!(state.last_log_viewport_height.get() < 15);
         assert_eq!(
@@ -1308,9 +1325,9 @@ mod tests {
         let mut state = make_state_with_sample_logs();
         state.horizontal_scroll = 12;
         let screen = render_to_string(&state, 120, 20);
-        // Pinned gutter elements (timestamp, level badge, tag) remain visible despite horizontal_scroll
+        // Pinned gutter elements (compact timestamp, level badge, tag) remain visible despite horizontal_scroll
         assert!(screen.contains("CrashHandler"));
-        assert!(screen.contains("04-19 10:00:04.500"));
+        assert!(screen.contains("10:00:04.500"));
     }
 
     #[test]
