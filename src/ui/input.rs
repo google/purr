@@ -486,6 +486,7 @@ fn handle_main_key(
             KeyCode::Char('t' | 'T') => {
                 state.trim_after_id = None;
                 state.trim_timestamp = None;
+                state.scroll_lock = false;
                 state.filter_dirty = true;
                 state.set_toast(Toast::info("Trim cleared"), DEFAULT_TOAST_DURATION);
                 return Vec::new();
@@ -680,6 +681,7 @@ fn handle_main_key(
             KeyCode::Char('f' | 'F') => {
                 let target_id = state.selected_entry_id();
                 state.scroll_lock = true;
+                state.preview_mode = PreviewMode::Hidden;
                 state.set_query(String::new(), false);
                 state.recompute_filter();
                 if let Some(id) = target_id {
@@ -708,6 +710,7 @@ fn handle_main_key(
             }
             KeyCode::Char('u' | 'U') => {
                 state.unique_mode = !state.unique_mode;
+                state.scroll_lock = false;
                 state.filter_dirty = true;
                 let label = if state.unique_mode { "ON" } else { "OFF" };
                 state.set_toast(
@@ -742,6 +745,7 @@ fn handle_main_key(
                 if let Some(entry) = state.selected_entry().cloned() {
                     state.trim_after_id = Some(entry.id);
                     state.trim_timestamp = entry.timestamp.clone();
+                    state.scroll_lock = false;
                     state.filter_dirty = true;
                     let label = entry
                         .timestamp
@@ -765,6 +769,7 @@ fn handle_main_key(
                 state.bookmarks.clear();
                 state.selected_index = 0;
                 state.scroll_offset = 0;
+                state.scroll_lock = false;
                 state.trim_after_id = None;
                 state.trim_timestamp = None;
                 state.filter_dirty = true;
@@ -784,19 +789,27 @@ fn handle_main_key(
                     );
                     return Vec::new();
                 }
+                state.selected_ids.clear();
                 return vec![UiAction::CopyLines(lines)];
             }
             KeyCode::Char('v' | 'V') => {
                 let (lines, line_number) = if !state.selected_ids.is_empty() {
                     (state.selected_lines_or_current(), Some(1))
+                } else if let Some(target_id) = state.selected_entry_id() {
+                    // Match purr v2 `-C 500`: open ±500 lines around cursor in current stream.
+                    let window = state.active_store().context_window(
+                        target_id,
+                        500,
+                        Some(state.stream_mode),
+                    );
+                    let line_no = window
+                        .iter()
+                        .position(|e| e.id == target_id)
+                        .map(|idx| idx + 1);
+                    let raw_lines = window.into_iter().map(|e| e.raw.clone()).collect();
+                    (raw_lines, line_no)
                 } else {
-                    let all = state.all_filtered_lines();
-                    let line_no = if all.is_empty() {
-                        None
-                    } else {
-                        Some(state.selected_index + 1)
-                    };
-                    (all, line_no)
+                    (Vec::new(), None)
                 };
                 if lines.is_empty() {
                     state.set_toast(
@@ -810,6 +823,7 @@ fn handle_main_key(
             // In standard Unix terminals (without Kitty keyboard protocol), Ctrl-\ sends
             // ASCII 0x1c (FS), which crossterm 0.28 decodes as Ctrl-4. Match both.
             KeyCode::Char('\\' | '4') => {
+                state.selected_ids.clear();
                 return vec![UiAction::CopyDeviceInfoAndBugreport];
             }
             KeyCode::Char('e' | 'E') => {
@@ -911,6 +925,7 @@ fn handle_main_key(
         KeyCode::End => {
             if !state.filtered.is_empty() {
                 state.selected_index = state.filtered.len() - 1;
+                state.scroll_lock = false;
                 state.preview_scroll_offset = None;
                 state.adjust_scroll();
             }
@@ -955,6 +970,7 @@ fn set_stream_mode(state: &mut AppState, mode: StreamMode) {
     if state.stream_mode != mode {
         state.stream_mode = mode;
         state.prev_stream_mode = mode;
+        state.scroll_lock = false;
         state.filter_dirty = true;
         state.preview_scroll_offset = None;
         state.set_toast(

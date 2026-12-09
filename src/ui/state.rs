@@ -431,9 +431,10 @@ impl AppState {
         if next != self.selected_index {
             self.selected_index = next;
             self.preview_scroll_offset = None;
-            if next < max_idx {
-                self.scroll_lock = true;
-            }
+            // Moving off the bottom enables scroll lock; reaching the bottom resumes live tailing.
+            self.scroll_lock = next < max_idx;
+        } else if next == max_idx {
+            self.scroll_lock = false;
         }
         self.adjust_scroll();
     }

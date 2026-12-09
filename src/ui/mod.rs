@@ -57,13 +57,34 @@ pub use crate::ui::render::render_frame;
 pub use crate::ui::state::{ActiveModal, AppState};
 
 const CAT_FACTS: &[&str] = &[
-    "Cat Fact #1: Cats spend roughly 70% of their lives sleeping.",
-    "Cat Fact #2: A group of cats is called a clowder.",
-    "Cat Fact #3: Cats have over 20 muscles that control their ears.",
-    "Cat Fact #4: A cat's purr vibrates at 25-150 Hz, a frequency that can promote tissue healing.",
-    "Cat Fact #5: Cats cannot taste sweetness due to a mutation in their sweet taste receptor.",
-    "Cat Fact #6: Each cat's nose print is as unique as a human fingerprint.",
-    "Cat Fact #7: purr v3.0 is written in Rust — zero subshells, zero flicker, pure purrformance!",
+    r"                                                        _                    )",
+    r"                                                        ( \_                  |",
+    r"                                _,-'/'_ , ;-.               \",
+    r".                  ,-'  O  ( ` .<= `.              \",
+    r"`.              ,'o O o 0     o , ,'-.           ,-'",
+    r#"`. `.          ,'o O 0/ 0 )___,.--','"""`--._,,--'"#,
+    r"__>. \       ,: ' o O/. o/  __,`--'-.                _,-'",
+    r"-._   `-``._/o 0 0(),| o/-''         `-.__      __,-'|",
+    r")_.   ` / ~':o ,-.\o \                 `----'     |",
+    r"        `-.-| 0 o.`.\ /o|`.|                           |",
+    r"                /o . ;.'`o|'|o \                           /",
+    r"                |`,,'  `._/0|\',\                         /",
+    r"                |`.|`._/ \o'||o |                         |",
+    r"                /,`/       )./|.'|                         /",
+    r"---------|.|--------\,\`--'-------------------------\",
+    r"                |O|         \``.                           |",
+    r"                |o|          `._)                          \",
+    r"                |(|                                         \",
+    r"                |O|                                          |",
+    r"hh     |)|                                          |",
+    r"                /(|                                          |",
+    r"                (o/                                           |",
+    r"                \)                                           /",
+    "",
+    "Cats who can purr can't roar, and vice-versa.",
+    "Cheetahs can't roar, but they can meow and purr.",
+    "This is because cheetahs are the cutest kittens at heart.",
+    "This has been Cat Facts with Alfred.",
 ];
 
 /// RAII guard that ensures raw mode, alternate screen, and mouse capture are always restored.
@@ -701,6 +722,7 @@ fn execute_ui_action(
             state.bookmarks.clear();
             state.selected_index = 0;
             state.scroll_offset = 0;
+            state.scroll_lock = false;
             state.trim_after_id = None;
             state.trim_timestamp = None;
             state.package_pids = package.as_ref().map(|_| Vec::new());
@@ -757,14 +779,10 @@ fn execute_ui_action(
                 .next()
                 .unwrap_or(&command)
                 .to_owned();
-            let help_cmd = format!("{base_cmd} --help");
             let adb_clone = Arc::clone(adb);
             let tx_clone = tx.clone();
             tokio::spawn(async move {
-                let res = adb_clone
-                    .run_shell_command(&serial, &help_cmd)
-                    .await
-                    .map_err(|e| e.to_string());
+                let res = fetch_adb_help_sequential(&adb_clone, &serial, &base_cmd).await;
                 let _ = tx_clone.send(AppEvent::AdbCommandFinished(res));
             });
         }
@@ -880,6 +898,49 @@ fn execute_ui_action(
         UiAction::SaveHistoryNow(query) => {
             save_query_to_history(query_history, state, query);
         }
+    }
+}
+
+/// Tries `<cmd> --help`, `<cmd> -h`, and `<cmd> help` sequentially via `AdbClient::run_shell_command`
+/// (zero host shell), stopping at the first command that exits 0 with non-empty output or returns >= 15 lines.
+pub async fn fetch_adb_help_sequential(
+    adb: &Arc<dyn AdbClient>,
+    serial: &str,
+    base_cmd: &str,
+) -> std::result::Result<AdbCommandResult, String> {
+    let candidates = [
+        format!("{base_cmd} --help"),
+        format!("{base_cmd} -h"),
+        format!("{base_cmd} help"),
+    ];
+    let mut best_ok: Option<AdbCommandResult> = None;
+    let mut last_err: Option<String> = None;
+
+    for candidate in candidates {
+        match adb.run_shell_command(serial, &candidate).await {
+            Ok(out) => {
+                let line_count = out.stdout_lines.len() + out.stderr_lines.len();
+                if (out.exit_code == 0 && line_count > 0) || line_count >= 15 {
+                    return Ok(out);
+                }
+                let prev_lines = best_ok
+                    .as_ref()
+                    .map(|b| b.stdout_lines.len() + b.stderr_lines.len())
+                    .unwrap_or(0);
+                if best_ok.is_none() || line_count > prev_lines {
+                    best_ok = Some(out);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+
+    if let Some(out) = best_ok {
+        Ok(out)
+    } else {
+        Err(last_err.unwrap_or_else(|| format!("Failed to fetch help for {base_cmd}")))
     }
 }
 
@@ -1431,5 +1492,157 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn v2_parity_fixes_a1_through_a6_and_a8() {
+        let mut state = make_state_with_sample_logs();
+
+        // A6: moving up locks scroll; moving back to bottom (Down / End) clears scroll_lock
+        assert!(!state.scroll_lock);
+        handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE));
+        assert!(state.scroll_lock);
+        handle_key_event(&mut state, key(KeyCode::Down, KeyModifiers::NONE));
+        assert!(!state.scroll_lock);
+
+        handle_key_event(&mut state, key(KeyCode::Home, KeyModifiers::NONE));
+        assert!(state.scroll_lock);
+        handle_key_event(&mut state, key(KeyCode::End, KeyModifiers::NONE));
+        assert!(!state.scroll_lock);
+
+        // A1: Ctrl-V without multi-select opens ±500 context window around selected entry
+        state.set_query("NetworkMonitor".into(), false);
+        state.recompute_filter();
+        assert_eq!(state.filtered.len(), 1);
+        let actions = handle_key_event(&mut state, key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        match actions.as_slice() {
+            [UiAction::OpenInEditor { lines, line_number }] => {
+                // Full verbose store has 5 lines around NetworkMonitor (#3), so cursor line is 3
+                assert_eq!(lines.len(), 5);
+                assert_eq!(*line_number, Some(3));
+            }
+            other => panic!("expected OpenInEditor with ±500 context, got {other:?}"),
+        }
+
+        // A3: Ctrl-F hides preview pane while jumping and clearing query
+        state.preview_mode = PreviewMode::CurrentStreamContext;
+        handle_key_event(&mut state, key(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert_eq!(state.preview_mode, PreviewMode::Hidden);
+        assert!(state.scroll_lock);
+        assert!(state.query.is_empty());
+
+        // A2: F1-F4, Ctrl-U, Ctrl-T, Ctrl-Alt-T, Ctrl-W all reset scroll_lock = false
+        handle_key_event(&mut state, key(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(!state.scroll_lock);
+        state.scroll_lock = true;
+        handle_key_event(&mut state, key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(!state.scroll_lock);
+        state.scroll_lock = true;
+        handle_key_event(&mut state, key(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(!state.scroll_lock);
+        state.scroll_lock = true;
+        handle_key_event(
+            &mut state,
+            key(KeyCode::Char('t'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+        );
+        assert!(!state.scroll_lock);
+
+        // A4: Ctrl-Y and Ctrl-\ clear multi-selection
+        state.selected_ids.insert(1);
+        state.selected_ids.insert(2);
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(state.selected_ids.is_empty());
+
+        state.selected_ids.insert(3);
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('\\'), KeyModifiers::CONTROL));
+        assert!(state.selected_ids.is_empty());
+
+        // A8: classic ASCII cheetah + Alfred's Cat Facts
+        assert!(CAT_FACTS.iter().any(|l| l.contains("Cat Facts with Alfred")));
+        assert!(CAT_FACTS.iter().any(|l| l.contains("Cheetahs can't roar")));
+    }
+
+    #[tokio::test]
+    async fn v2_parity_a5_help_falls_back_from_double_dash_to_h_and_help() {
+        use std::sync::Mutex;
+
+        struct FallbackAdb {
+            seen: Mutex<Vec<String>>,
+        }
+
+        impl AdbClient for FallbackAdb {
+            fn list_devices(&self) -> crate::adb::BoxFuture<'_, Result<Vec<DeviceInfo>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_device_info<'a>(
+                &'a self,
+                serial: &'a str,
+            ) -> crate::adb::BoxFuture<'a, Result<DeviceInfo>> {
+                let s = serial.to_owned();
+                Box::pin(async move { Ok(DeviceInfo::new(s, DeviceState::Device)) })
+            }
+            fn spawn_logcat_stream(
+                &self,
+                _config: LogcatStreamConfig,
+            ) -> Result<LogcatStreamHandle> {
+                anyhow::bail!("unused")
+            }
+            fn run_shell_command<'a>(
+                &'a self,
+                _serial: &'a str,
+                command: &'a str,
+            ) -> crate::adb::BoxFuture<'a, Result<AdbCommandResult>> {
+                let cmd = command.to_owned();
+                self.seen.lock().unwrap().push(cmd.clone());
+                Box::pin(async move {
+                    if cmd.ends_with(" help") {
+                        Ok(AdbCommandResult {
+                            command: cmd,
+                            stdout_lines: vec!["Package manager (pm) usage:".into()],
+                            stderr_lines: Vec::new(),
+                            exit_code: 0,
+                        })
+                    } else {
+                        Ok(AdbCommandResult {
+                            command: cmd,
+                            stdout_lines: Vec::new(),
+                            stderr_lines: vec!["Unknown option".into()],
+                            exit_code: 1,
+                        })
+                    }
+                })
+            }
+            fn clear_logcat<'a>(&'a self, _serial: &'a str) -> crate::adb::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn capture_bugreport<'a>(
+                &'a self,
+                _serial: &'a str,
+                _output_dir: &'a std::path::Path,
+            ) -> crate::adb::BoxFuture<'a, Result<std::path::PathBuf>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn resolve_package_pids<'a>(
+                &'a self,
+                _serial: &'a str,
+                _package: &'a str,
+            ) -> crate::adb::BoxFuture<'a, Result<Vec<u32>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn version(&self) -> crate::adb::BoxFuture<'_, Result<String>> {
+                Box::pin(async { Ok("mock".into()) })
+            }
+        }
+
+        let adb_impl = Arc::new(FallbackAdb {
+            seen: Mutex::new(Vec::new()),
+        });
+        let adb: Arc<dyn AdbClient> = adb_impl.clone();
+        let res = fetch_adb_help_sequential(&adb, "emu", "pm").await.unwrap();
+        assert_eq!(res.command, "pm help");
+        assert_eq!(
+            *adb_impl.seen.lock().unwrap(),
+            vec!["pm --help", "pm -h", "pm help"]
+        );
     }
 }

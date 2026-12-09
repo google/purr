@@ -129,7 +129,7 @@ impl AppConfig {
             theme: cli.theme.or(file_cfg.theme).unwrap_or_default(),
             line_wrap: file_cfg.line_wrap.unwrap_or(false),
             relative_time: file_cfg.relative_time.unwrap_or(false),
-            mouse_enabled: file_cfg.mouse_enabled.unwrap_or(true),
+            mouse_enabled: file_cfg.mouse_enabled.unwrap_or(false),
             export_format: cli
                 .export_format
                 .or(file_cfg.export_format)
@@ -342,7 +342,7 @@ theme = "solarized"
 max_lines = 250000
 line_wrap = true
 relative_time = true
-mouse_enabled = false
+mouse_enabled = true
 export_format = "jsonl"
 
 [[presets]]
@@ -366,7 +366,7 @@ query = "tag:OkHttp"
         assert_eq!(cfg.max_lines, 250_000);
         assert!(cfg.line_wrap);
         assert!(cfg.relative_time);
-        assert!(!cfg.mouse_enabled);
+        assert!(cfg.mouse_enabled);
         assert_eq!(cfg.export_format, ExportFormat::Jsonl);
         assert_eq!(cfg.find_preset("crashes").unwrap().query, "tag:MyCrash");
         assert_eq!(cfg.find_preset("network").unwrap().query, "tag:OkHttp");
@@ -383,5 +383,6 @@ query = "tag:OkHttp"
         let cfg = AppConfig::from_config_file_and_cli(&cfg_path, &cli);
         assert!(cfg.config_warning.is_some());
         assert_eq!(cfg.theme, ThemeName::Dark);
+        assert!(!cfg.mouse_enabled);
     }
 }
