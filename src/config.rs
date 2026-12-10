@@ -142,7 +142,7 @@ impl AppConfig {
             max_lines,
             max_history_entries: 500,
             history_save_delay_ms: file_cfg.history_save_delay_ms.unwrap_or(3_500),
-            context_radius: file_cfg.context_radius.unwrap_or(200).max(1),
+            context_radius: file_cfg.context_radius.unwrap_or(200).clamp(1, 5_000),
             export_dir: std::env::temp_dir(),
         }
     }
@@ -161,20 +161,22 @@ pub fn default_presets() -> Vec<FilterPreset> {
         FilterPreset {
             name: "crashes".to_owned(),
             description: Some("Fatal exceptions, AndroidRuntime, and native tombstones".to_owned()),
-            query: "/FATAL EXCEPTION|AndroidRuntime|DEBUG\\s*:\\s*\\*\\*\\*\\s*\\*\\*\\*/i"
-                .to_owned(),
+            query: "/FATAL\\s+EXCEPTION|AndroidRuntime|SIGSEGV|SIGABRT|tombstone/i".to_owned(),
             stream: Some("error".to_owned()),
         },
         FilterPreset {
             name: "anr".to_owned(),
             description: Some("Application Not Responding diagnostics".to_owned()),
-            query: "/ANR in|Input dispatching timed out|Application Not Responding/i".to_owned(),
+            query:
+                "/ANR\\s+in|Application\\s+Not\\s+Responding|Input\\s+dispatching\\s+timed\\s+out/i"
+                    .to_owned(),
             stream: Some("warn".to_owned()),
         },
         FilterPreset {
             name: "gc".to_owned(),
             description: Some("ART garbage collection and heap pauses".to_owned()),
-            query: "/GC\\s+(freed|paused)|Background concurrent copying GC|AllocSpace/i".to_owned(),
+            query: "/GC_CONCURRENT|GC_FOR_ALLOC|Background\\s+concurrent|Freed\\s+[0-9]+/i"
+                .to_owned(),
             stream: Some("info".to_owned()),
         },
         FilterPreset {
@@ -327,7 +329,8 @@ pub fn parse_clipboard_program(val: &str) -> Option<ClipboardMode> {
 /// Resolves clipboard mode from `$PURR_CLIPBOARD` / `$COPY_PROGRAM` without shell `eval`.
 pub fn resolve_clipboard_mode() -> ClipboardMode {
     if let Ok(val) = std::env::var("PURR_CLIPBOARD") {
-        if val.eq_ignore_ascii_case("osc52") || val.eq_ignore_ascii_case("osc52_copy") {
+        let trimmed = val.trim();
+        if trimmed.eq_ignore_ascii_case("osc52") || trimmed.eq_ignore_ascii_case("osc52_copy") {
             return ClipboardMode::Osc52Only;
         }
     }
@@ -450,5 +453,30 @@ query = "tag:OkHttp"
         assert!(cfg.config_warning.is_some());
         assert_eq!(cfg.theme, ThemeName::Dark);
         assert!(!cfg.mouse_enabled);
+    }
+
+    #[test]
+    fn default_presets_parse_without_errors_and_context_radius_is_clamped() {
+        for preset in default_presets() {
+            let parsed = crate::engine::parse_query(&preset.query);
+            assert!(
+                parsed.error.is_none(),
+                "preset '{}' failed to parse: {:?}",
+                preset.name,
+                parsed.error
+            );
+            assert!(
+                !parsed.clauses.is_empty(),
+                "preset '{}' produced empty clauses",
+                preset.name
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "context_radius = 9000000000000000000\n").unwrap();
+        let cli = CliArgs::parse_from(["purr"]);
+        let cfg = AppConfig::from_config_file_and_cli(&cfg_path, &cli);
+        assert_eq!(cfg.context_radius, 5_000);
     }
 }

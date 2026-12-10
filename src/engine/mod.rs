@@ -84,8 +84,9 @@ pub struct ParsedQuery {
     pub clauses: Vec<QueryClause>,
     /// Non-fatal parse diagnostics (e.g. invalid regex syntax) to surface cleanly in UI.
     pub error: Option<String>,
-    /// Optional OR-separated AND-groups (populated when `|` separates clauses).
-    pub(crate) or_groups: Vec<Vec<QueryClause>>,
+    /// CNF AND-of-ORs groups (populated when `|` separates clauses; e.g. `a | b !c` =>
+    /// `[[a, b], [!c]]`, matching v2 `fzf --exact` precedence).
+    pub(crate) and_groups: Vec<Vec<QueryClause>>,
 }
 
 /// Filtering and view parameters applied when querying [`LogStore`].
@@ -330,7 +331,7 @@ impl LogStore {
         };
 
         // Pre-compile fuzzy atoms once outside the hot loop.
-        let use_or_groups = !query.or_groups.is_empty();
+        let use_cnf = !query.and_groups.is_empty();
         let mut has_fuzzy = false;
 
         let compile_atoms = |clauses: &[QueryClause], has_fuzzy: &mut bool| -> Vec<Option<Atom>> {
@@ -352,14 +353,14 @@ impl LogStore {
             atoms
         };
 
-        let single_atoms: Vec<Option<Atom>> = if !use_or_groups {
+        let single_atoms: Vec<Option<Atom>> = if !use_cnf {
             compile_atoms(&query.clauses, &mut has_fuzzy)
         } else {
             Vec::new()
         };
-        let group_atoms: Vec<Vec<Option<Atom>>> = if use_or_groups {
+        let cnf_atoms: Vec<Vec<Option<Atom>>> = if use_cnf {
             query
-                .or_groups
+                .and_groups
                 .iter()
                 .map(|g| compile_atoms(g, &mut has_fuzzy))
                 .collect()
@@ -416,11 +417,11 @@ impl LogStore {
                 }
             }
 
-            // 3. Query clauses (single AND-group fast path, or OR-of-AND groups when `|` is used).
+            // 3. Query clauses (single AND-group fast path, or CNF AND-of-ORs when `|` is used).
             let total_score: u32 = if !has_clauses {
                 0
-            } else if !use_or_groups {
-                match eval_clause_group(
+            } else if !use_cnf {
+                match eval_and_clauses(
                     entry,
                     &query.clauses,
                     &single_atoms,
@@ -432,26 +433,37 @@ impl LogStore {
                     None => continue,
                 }
             } else {
-                let mut best_score: Option<u32> = None;
-                for (group, atoms) in query.or_groups.iter().zip(group_atoms.iter()) {
-                    if let Some(score) = eval_clause_group(
-                        entry,
-                        group,
-                        atoms,
-                        relevance_sort,
-                        &mut matcher,
-                        &mut utf32_buf,
-                    ) {
-                        best_score = Some(best_score.map_or(score, |prev| prev.max(score)));
-                        if !relevance_sort {
+                let mut sum_score: u32 = 0;
+                let mut all_groups_matched = true;
+                for (or_group, atoms) in query.and_groups.iter().zip(cnf_atoms.iter()) {
+                    let mut best_branch: Option<u32> = None;
+                    for (clause, atom) in or_group.iter().zip(atoms.iter()) {
+                        if let Some(score) = eval_single_clause(
+                            entry,
+                            clause,
+                            atom.as_ref(),
+                            relevance_sort,
+                            &mut matcher,
+                            &mut utf32_buf,
+                        ) {
+                            best_branch = Some(best_branch.map_or(score, |prev| prev.max(score)));
+                            if !relevance_sort {
+                                break;
+                            }
+                        }
+                    }
+                    match best_branch {
+                        Some(score) => sum_score = sum_score.saturating_add(score),
+                        None => {
+                            all_groups_matched = false;
                             break;
                         }
                     }
                 }
-                match best_score {
-                    Some(score) => score,
-                    None => continue,
+                if !all_groups_matched {
+                    continue;
                 }
+                sum_score
             };
 
             // 4. O(1) Unique Mode deduplication with exact filtered-slice repeat counts.
@@ -754,9 +766,142 @@ fn clean_cow(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Evaluates a single AND-group of [`QueryClause`]s against `entry`, returning `Some(score)`
+/// Evaluates a single [`QueryClause`] against `entry`, returning `Some(score)` if it matches
+/// or `None` if it does not match.
+#[inline]
+fn eval_single_clause(
+    entry: &LogEntry,
+    clause: &QueryClause,
+    fuzzy_atom: Option<&Atom>,
+    relevance_sort: bool,
+    matcher: &mut Option<Matcher>,
+    utf32_buf: &mut Vec<char>,
+) -> Option<u32> {
+    match &clause.term {
+        QueryTerm::Pid(pid) => {
+            let matched = entry.pid == Some(*pid);
+            (matched != clause.negated).then_some(0)
+        }
+        QueryTerm::Tid(tid) => {
+            let matched = entry.tid == Some(*tid);
+            (matched != clause.negated).then_some(0)
+        }
+        QueryTerm::Level(min_level) => {
+            let matched = entry.level >= *min_level;
+            (matched != clause.negated).then_some(0)
+        }
+        QueryTerm::Tag(tag) => {
+            let entry_tag = clean_cow(&entry.tag);
+            if relevance_sort && !clause.negated {
+                let (start, end) = query::find_span_ignore_case(&entry_tag, tag)?;
+                if query::eq_ignore_case(&entry_tag, tag) {
+                    Some(260)
+                } else {
+                    Some(
+                        140u32.saturating_add(boundary_and_position_bonus(
+                            &entry_tag, tag, start, end,
+                        )),
+                    )
+                }
+            } else {
+                let matched = query::contains_ignore_ascii_case(&entry_tag, tag);
+                if matched == clause.negated {
+                    None
+                } else {
+                    Some(if clause.negated { 0 } else { 100 })
+                }
+            }
+        }
+        QueryTerm::Exact(needle) => {
+            if relevance_sort && !clause.negated {
+                score_entry_exact(entry, needle)
+            } else {
+                let msg = clean_cow(&entry.message);
+                let tag = clean_cow(&entry.tag);
+                let matched = query::contains_ignore_ascii_case(&msg, needle)
+                    || query::contains_ignore_ascii_case(&tag, needle)
+                    || {
+                        let raw = clean_cow(&entry.raw);
+                        query::contains_ignore_ascii_case(&raw, needle)
+                    };
+                if matched == clause.negated {
+                    None
+                } else {
+                    Some(if clause.negated { 0 } else { 100 })
+                }
+            }
+        }
+        QueryTerm::Prefix(prefix) => {
+            let msg = clean_cow(&entry.message);
+            let tag = clean_cow(&entry.tag);
+            let matched = query::starts_with_ignore_case_end(&msg, prefix).is_some()
+                || query::starts_with_ignore_case_end(&tag, prefix).is_some()
+                || {
+                    let raw = clean_cow(&entry.raw);
+                    query::starts_with_ignore_case_end(&raw, prefix).is_some()
+                };
+            if matched == clause.negated {
+                None
+            } else {
+                Some(if clause.negated { 0 } else { 140 })
+            }
+        }
+        QueryTerm::Suffix(suffix) => {
+            let msg = clean_cow(&entry.message);
+            let tag = clean_cow(&entry.tag);
+            let matched = query::ends_with_ignore_case_start(&msg, suffix).is_some()
+                || query::ends_with_ignore_case_start(&tag, suffix).is_some()
+                || {
+                    let raw = clean_cow(&entry.raw);
+                    query::ends_with_ignore_case_start(&raw, suffix).is_some()
+                };
+            if matched == clause.negated {
+                None
+            } else {
+                Some(if clause.negated { 0 } else { 140 })
+            }
+        }
+        QueryTerm::ExactFull(full) => {
+            let msg = clean_cow(&entry.message);
+            let tag = clean_cow(&entry.tag);
+            let matched =
+                query::eq_ignore_case(&msg, full) || query::eq_ignore_case(&tag, full) || {
+                    let raw = clean_cow(&entry.raw);
+                    query::eq_ignore_case(&raw, full)
+                };
+            if matched == clause.negated {
+                None
+            } else {
+                Some(if clause.negated { 0 } else { 200 })
+            }
+        }
+        QueryTerm::Regex(re) => {
+            let raw = clean_cow(&entry.raw);
+            let msg = clean_cow(&entry.message);
+            let tag = clean_cow(&entry.tag);
+            let matched = re.is_match(&raw) || re.is_match(&msg) || re.is_match(&tag);
+            if matched == clause.negated {
+                None
+            } else {
+                Some(if clause.negated { 0 } else { 100 })
+            }
+        }
+        QueryTerm::Fuzzy(_) => {
+            let atom = fuzzy_atom.expect("fuzzy atom");
+            let m = matcher.as_mut().expect("matcher");
+            let score = score_entry_fuzzy(entry, atom, m, utf32_buf);
+            match (score, clause.negated) {
+                (Some(s), false) => Some(u32::from(s)),
+                (None, true) => Some(0),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Evaluates a slice of AND-ed [`QueryClause`]s against `entry`, returning `Some(total_score)`
 /// if every clause matches or `None` on the first mismatch.
-fn eval_clause_group(
+fn eval_and_clauses(
     entry: &LogEntry,
     clauses: &[QueryClause],
     fuzzy_atoms: &[Option<Atom>],
@@ -765,128 +910,17 @@ fn eval_clause_group(
     utf32_buf: &mut Vec<char>,
 ) -> Option<u32> {
     let mut total_score: u32 = 0;
-
-    for (clause_idx, clause) in clauses.iter().enumerate() {
-        match &clause.term {
-            QueryTerm::Pid(pid) => {
-                let matched = entry.pid == Some(*pid);
-                if matched == clause.negated {
-                    return None;
-                }
-            }
-            QueryTerm::Tid(tid) => {
-                let matched = entry.tid == Some(*tid);
-                if matched == clause.negated {
-                    return None;
-                }
-            }
-            QueryTerm::Level(min_level) => {
-                let matched = entry.level >= *min_level;
-                if matched == clause.negated {
-                    return None;
-                }
-            }
-            QueryTerm::Tag(tag) => {
-                let matched = query::contains_ignore_ascii_case(&entry.tag, tag);
-                if matched == clause.negated {
-                    return None;
-                }
-            }
-            QueryTerm::Exact(needle) => {
-                if relevance_sort && !clause.negated {
-                    let s = score_entry_exact(entry, needle)?;
-                    total_score = total_score.saturating_add(s);
-                } else {
-                    let msg = clean_cow(&entry.message);
-                    let tag = clean_cow(&entry.tag);
-                    let matched = query::contains_ignore_ascii_case(&msg, needle)
-                        || query::contains_ignore_ascii_case(&tag, needle)
-                        || {
-                            let raw = clean_cow(&entry.raw);
-                            query::contains_ignore_ascii_case(&raw, needle)
-                        };
-                    if matched == clause.negated {
-                        return None;
-                    }
-                    if !clause.negated {
-                        total_score = total_score.saturating_add(100);
-                    }
-                }
-            }
-            QueryTerm::Prefix(prefix) => {
-                let msg = clean_cow(&entry.message);
-                let tag = clean_cow(&entry.tag);
-                let matched = query::starts_with_ignore_case_end(&msg, prefix).is_some()
-                    || query::starts_with_ignore_case_end(&tag, prefix).is_some()
-                    || {
-                        let raw = clean_cow(&entry.raw);
-                        query::starts_with_ignore_case_end(&raw, prefix).is_some()
-                    };
-                if matched == clause.negated {
-                    return None;
-                }
-                if !clause.negated {
-                    total_score = total_score.saturating_add(140);
-                }
-            }
-            QueryTerm::Suffix(suffix) => {
-                let msg = clean_cow(&entry.message);
-                let tag = clean_cow(&entry.tag);
-                let matched = query::ends_with_ignore_case_start(&msg, suffix).is_some()
-                    || query::ends_with_ignore_case_start(&tag, suffix).is_some()
-                    || {
-                        let raw = clean_cow(&entry.raw);
-                        query::ends_with_ignore_case_start(&raw, suffix).is_some()
-                    };
-                if matched == clause.negated {
-                    return None;
-                }
-                if !clause.negated {
-                    total_score = total_score.saturating_add(140);
-                }
-            }
-            QueryTerm::ExactFull(full) => {
-                let msg = clean_cow(&entry.message);
-                let tag = clean_cow(&entry.tag);
-                let matched =
-                    query::eq_ignore_case(&msg, full) || query::eq_ignore_case(&tag, full) || {
-                        let raw = clean_cow(&entry.raw);
-                        query::eq_ignore_case(&raw, full)
-                    };
-                if matched == clause.negated {
-                    return None;
-                }
-                if !clause.negated {
-                    total_score = total_score.saturating_add(200);
-                }
-            }
-            QueryTerm::Regex(re) => {
-                let raw = clean_cow(&entry.raw);
-                let msg = clean_cow(&entry.message);
-                let tag = clean_cow(&entry.tag);
-                let matched = re.is_match(&raw) || re.is_match(&msg) || re.is_match(&tag);
-                if matched == clause.negated {
-                    return None;
-                }
-                if !clause.negated {
-                    total_score = total_score.saturating_add(100);
-                }
-            }
-            QueryTerm::Fuzzy(_) => {
-                let atom = fuzzy_atoms[clause_idx].as_ref().expect("fuzzy atom");
-                let m = matcher.as_mut().expect("matcher");
-                let score = score_entry_fuzzy(entry, atom, m, utf32_buf);
-                match (score, clause.negated) {
-                    (Some(s), false) => {
-                        total_score = total_score.saturating_add(u32::from(s));
-                    }
-                    (None, true) => {}
-                    _ => return None,
-                }
-            }
-        }
+    for (clause, atom) in clauses.iter().zip(fuzzy_atoms.iter()) {
+        let s = eval_single_clause(
+            entry,
+            clause,
+            atom.as_ref(),
+            relevance_sort,
+            matcher,
+            utf32_buf,
+        )?;
+        total_score = total_score.saturating_add(s);
     }
-
     Some(total_score)
 }
 
@@ -952,32 +986,41 @@ fn score_entry_exact(entry: &LogEntry, needle: &str) -> Option<u32> {
 #[inline]
 fn boundary_and_position_bonus(haystack: &str, needle: &str, start: usize, end: usize) -> u32 {
     let mut bonus: u32 = 0;
-    let bytes = haystack.as_bytes();
 
-    // Leading word boundary or camelCase boundary (`lower->UPPER`).
+    // Leading Unicode word boundary or camelCase boundary (`lower->UPPER`).
     if start == 0 {
         bonus += 30;
-    } else if let Some(&prev) = bytes.get(start - 1) {
-        if !prev.is_ascii_alphanumeric() {
-            bonus += 30;
-        } else if prev.is_ascii_lowercase()
-            && bytes.get(start).is_some_and(|b| b.is_ascii_uppercase())
-        {
-            bonus += 25;
+    } else if haystack.is_char_boundary(start) {
+        if let Some(prev_ch) = haystack[..start].chars().next_back() {
+            if !prev_ch.is_alphanumeric() {
+                bonus += 30;
+            } else if prev_ch.is_lowercase()
+                && haystack[start..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_uppercase())
+            {
+                bonus += 25;
+            }
         }
     }
 
-    // Trailing word boundary or camelCase boundary (`lower->UPPER`).
-    if end >= bytes.len() {
+    // Trailing Unicode word boundary or camelCase boundary (`lower->UPPER`).
+    if end >= haystack.len() {
         bonus += 20;
-    } else if let Some(&next) = bytes.get(end) {
-        if !next.is_ascii_alphanumeric() {
-            bonus += 20;
-        } else if next.is_ascii_uppercase()
-            && end > start
-            && bytes.get(end - 1).is_some_and(|b| b.is_ascii_lowercase())
-        {
-            bonus += 15;
+    } else if haystack.is_char_boundary(end) {
+        if let Some(next_ch) = haystack[end..].chars().next() {
+            if !next_ch.is_alphanumeric() {
+                bonus += 20;
+            } else if next_ch.is_uppercase()
+                && end > start
+                && haystack[..end]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_lowercase())
+            {
+                bonus += 15;
+            }
         }
     }
 
@@ -1886,11 +1929,23 @@ mod tests {
         assert!(matches!(&q.clauses[0].term, QueryTerm::Exact(s) if s == "/system/bin"));
         assert!(matches!(&q.clauses[1].term, QueryTerm::Exact(s) if s == "ril/ims"));
 
-        // `/data/sms/` has >1 unescaped `/` -> literal Exact, not regex
-        let q_path = parse_query("/data/sms/");
-        assert!(q_path.error.is_none());
-        assert_eq!(q_path.clauses.len(), 1);
-        assert!(matches!(&q_path.clauses[0].term, QueryTerm::Exact(s) if s == "/data/sms/"));
+        // `/data/sms/`, `/data/sms`, `/data/mms`, and `//` -> literal Exact, not regex!
+        for path in ["/data/sms/", "/data/sms", "/data/mms", "//"] {
+            let q_path = parse_query(path);
+            assert!(q_path.error.is_none(), "unexpected error for {path}");
+            assert_eq!(q_path.clauses.len(), 1);
+            assert!(
+                matches!(&q_path.clauses[0].term, QueryTerm::Exact(s) if s == path),
+                "expected Exact({path:?}), got {:?}",
+                q_path.clauses[0].term
+            );
+        }
+
+        // Valid unique regex flag subsets (`/foo/im`, `/foo/ims`) still parse as Regex
+        let q_flags = parse_query("/foo/im");
+        assert!(q_flags.error.is_none());
+        assert_eq!(q_flags.clauses.len(), 1);
+        assert!(matches!(&q_flags.clauses[0].term, QueryTerm::Regex(_)));
 
         // Escaped space inside regex `\ ` stays single regex token
         let q_space_re = parse_query(r"/foo\ bar/i");
@@ -1951,10 +2006,44 @@ mod tests {
         let ids: Vec<u64> = res.iter().map(|m| m.entry_id).collect();
         assert_eq!(ids, vec![1, 3]);
 
-        // Compound OR of AND groups: `tag:Alpha complete | tag:Beta ack`
-        let res = store.filter(&parse_query("tag:Alpha complete | tag:Beta ack"), &opts);
-        let ids: Vec<u64> = res.iter().map(|m| m.entry_id).collect();
-        assert_eq!(ids, vec![1, 2]);
+        // CNF OR precedence (`|` binds tighter than space-AND, matching v2 `fzf --exact`):
+        // `crash | anr !spam` => `(crash OR anr) AND !spam`
+        let mut cnf_store = LogStore::new(100);
+        cnf_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Error,
+            "T",
+            "crash in worker",
+        )); // id 1: matches crash, no spam -> MATCH
+        cnf_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Error,
+            "T",
+            "crash with spam",
+        )); // id 2: matches crash, HAS spam -> EXCLUDED by `!spam`!
+        cnf_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Error,
+            "T",
+            "anr in main thread",
+        )); // id 3: matches anr, no spam -> MATCH
+        cnf_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Error,
+            "T",
+            "anr with spam",
+        )); // id 4: matches anr, HAS spam -> EXCLUDED by `!spam`!
+        let cnf_res = cnf_store.filter(&parse_query("crash | anr !spam"), &opts);
+        let cnf_ids: Vec<u64> = cnf_res.iter().map(|m| m.entry_id).collect();
+        assert_eq!(cnf_ids, vec![1, 3]);
 
         // Trailing `|` while typing does not break matching
         let res = store.filter(&parse_query("Alpha |"), &opts);
@@ -2094,6 +2183,81 @@ mod tests {
         assert!(
             s2 > s1,
             "expected camelCase best-occurrence score {s2} > {s1}"
+        );
+
+        // Unicode word boundary: `cafétest` must NOT get a leading word-boundary bonus on `test`,
+        // whereas `café test` MUST get the leading word-boundary bonus.
+        let mut uni_store = LogStore::new(100);
+        uni_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Tag",
+            "cafétest",
+        ));
+        uni_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Tag",
+            "café test",
+        ));
+        let uni_res = uni_store.filter(
+            &parse_query("test"),
+            &FilterOptions {
+                sort_mode: SortMode::Relevance,
+                ..Default::default()
+            },
+        );
+        assert_eq!(uni_res.len(), 2);
+        let s_joined = uni_res.iter().find(|m| m.entry_id == 1).unwrap().score;
+        let s_spaced = uni_res.iter().find(|m| m.entry_id == 2).unwrap().score;
+        assert!(
+            s_spaced > s_joined,
+            "expected `café test` ({s_spaced}) > `cafétest` ({s_joined})"
+        );
+
+        // `tag:` relevance scoring: exact tag match outscores partial tag match
+        let mut tag_store = LogStore::new(100);
+        tag_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "TestManager",
+            "hello",
+        ));
+        tag_store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "Test",
+            "hello",
+        ));
+        let tag_res = tag_store.filter(
+            &parse_query("tag:Test"),
+            &FilterOptions {
+                sort_mode: SortMode::Relevance,
+                ..Default::default()
+            },
+        );
+        assert_eq!(tag_res.len(), 2);
+        // Ascending relevance sort: partial tag (id 1) first, exact tag (id 2) at bottom `len - 1`
+        assert_eq!(tag_res[0].entry_id, 1);
+        assert_eq!(tag_res[1].entry_id, 2);
+        assert!(tag_res[1].score > tag_res[0].score);
+
+        // `add_tag_to_query` preserves whitespace on no-op and strips bare `!Tag`
+        assert_eq!(
+            add_tag_to_query("  crash   tag:ActivityManager  ", "ActivityManager"),
+            "  crash   tag:ActivityManager  "
+        );
+        assert_eq!(
+            add_tag_to_query("crash !ActivityManager", "ActivityManager"),
+            "crash tag:ActivityManager"
         );
     }
 }

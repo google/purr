@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -43,6 +43,7 @@ fn install_panic_hook() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = CliArgs::parse().normalized();
+    let adb_path = cli.adb_path_buf();
 
     if cli.version {
         println!("{}", format_version_short());
@@ -50,39 +51,48 @@ async fn main() -> Result<()> {
     }
 
     if cli.version_verbose {
-        let adb = RealAdbClient::new(&cli.adb_path);
+        let adb = RealAdbClient::new(&adb_path);
         let adb_ver = adb.version().await.ok();
-        println!(
-            "{}",
-            format_version_verbose(&cli.adb_path, adb_ver.as_deref())
-        );
+        println!("{}", format_version_verbose(&adb_path, adb_ver.as_deref()));
         return Ok(());
     }
 
+    if cli.is_explicit_stdin_file() && std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "cannot read from stdin (`-f -`) when stdin is an interactive terminal; pipe logs into purr instead (e.g. `adb logcat -d | purr -f -`)"
+        );
+    }
+
     if let Some(ref path) = cli.file {
-        if !cli.is_explicit_stdin_file() && !path.exists() {
-            if path.to_str().is_some_and(|s| s.starts_with('-')) {
-                anyhow::bail!(
-                    "failed to open log file {}: No such file or directory\nnote: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used",
-                    path.display()
-                );
-            } else {
-                anyhow::bail!(
-                    "failed to open log file {}: No such file or directory",
-                    path.display()
-                );
+        if !cli.is_explicit_stdin_file() {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => {
+                    anyhow::bail!("cannot open log file {}: Is a directory", path.display());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && path.to_str().is_some_and(|s| s.starts_with('-'))
+                    {
+                        anyhow::bail!(
+                            "failed to open log file {}: {err}\nnote: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used",
+                            path.display()
+                        );
+                    }
+                    anyhow::bail!("failed to open log file {}: {err}", path.display());
+                }
             }
         }
     }
 
-    let adb_client = RealAdbClient::new(&cli.adb_path);
+    let adb_client = RealAdbClient::new(&adb_path);
 
     // In live ADB mode (not `-f` file and not stdin), fail fast if `adb` cannot be executed.
     if cli.file.is_none() && !cli.is_stdin_mode() {
         if let Err(err) = adb_client.version().await {
             eprintln!(
-                "Error: failed to execute adb at '{}': {err}\nInstall Android Platform Tools or pass -A/--adb-path <path>.",
-                cli.adb_path.display()
+                "Error: failed to execute adb at '{}': {err:#}\nInstall Android Platform Tools or pass -A/--adb-path <path>.",
+                adb_path.display()
             );
             std::process::exit(EXIT_ADB_UNAVAILABLE);
         }

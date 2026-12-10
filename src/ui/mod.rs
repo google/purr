@@ -325,18 +325,35 @@ fn spawn_stdin_stream(stream_gen: u64, tx: mpsc::UnboundedSender<AppEvent>) {
     });
 }
 
-/// Waits for an external termination signal (`SIGTERM` on Unix; pending forever elsewhere).
-async fn wait_for_terminate_signal() {
+/// Persistent termination signal waiter (`SIGTERM` on Unix; pending forever elsewhere).
+struct TerminateSignal {
     #[cfg(unix)]
-    {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    inner: Option<tokio::signal::unix::Signal>,
+}
+
+impl TerminateSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
         {
+            Self {
+                inner: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if let Some(ref mut sig) = self.inner {
             let _ = sig.recv().await;
             return;
         }
+        std::future::pending::<()>().await;
     }
-    std::future::pending::<()>().await;
 }
 
 /// Main TUI entrypoint: sets up terminal raw mode / alternate screen, runs the async event loop,
@@ -493,6 +510,12 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
     let history_delay = Duration::from_millis(config.history_save_delay_ms);
     let mut last_pid_poll = Instant::now();
 
+    // Create persistent SIGINT / SIGTERM listeners ONCE before the loop so signals arriving
+    // during draw, filtering, or Ctrl-V editor launch are never dropped.
+    let mut sigterm = TerminateSignal::new();
+    let ctrl_c_fut = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c_fut);
+
     loop {
         if needs_redraw {
             if state.filter_dirty {
@@ -509,12 +532,12 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
         tokio::select! {
             biased;
 
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut ctrl_c_fut => {
                 state.should_quit = true;
                 break;
             }
 
-            _ = wait_for_terminate_signal() => {
+            _ = sigterm.recv() => {
                 state.should_quit = true;
                 break;
             }
@@ -616,7 +639,7 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                                 }
                             }
                             Err(err) => {
-                                if !state.is_offline {
+                                if !state.is_offline && state.current_serial.is_none() {
                                     state.connection = ConnectionState::Disconnected(err.clone());
                                 }
                                 state.set_toast(
@@ -635,7 +658,13 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                             }
                         }
                     }
-                    AppEvent::AdbCommandFinished(res) => {
+                    AppEvent::AdbCommandFinished {
+                        req_id,
+                        result: res,
+                    } => {
+                        if req_id != state.adb_cmd_req_id {
+                            continue;
+                        }
                         state.adb_cmd_running = false;
                         state.adb_cmd_store.clear();
                         match res {
@@ -686,30 +715,35 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                         }
                         needs_redraw = true;
                     }
-                    AppEvent::LogcatCleared(res) => {
-                        match res {
-                            Ok(()) => {
-                                // Restart live stream after logcat -c completes so pre-wipe lines never return.
-                                if let Some(serial) = state.current_serial.clone() {
-                                    if let Some(old) = active_stream.take() {
-                                        old.stop();
-                                    }
-                                    pending_batches.clear();
-                                    current_stream_gen = current_stream_gen.wrapping_add(1);
-                                    active_stream = start_device_stream(
-                                        &adb,
-                                        serial,
-                                        extra_adb_args.clone(),
-                                        cli.package.clone(),
-                                        current_stream_gen,
-                                        tx.clone(),
-                                    );
-                                }
-                                state.set_toast(
-                                    Toast::success("Device logcat cleared"),
-                                    DEFAULT_TOAST_DURATION,
-                                );
+                    AppEvent::LogcatCleared {
+                        stream_gen,
+                        result: res,
+                    } => {
+                        if stream_gen != current_stream_gen {
+                            continue;
+                        }
+                        // Always restart live stream on both Ok and Err so a failed logcat -c
+                        // never leaves live streaming dead.
+                        if let Some(serial) = state.current_serial.clone() {
+                            if let Some(old) = active_stream.take() {
+                                old.stop();
                             }
+                            pending_batches.clear();
+                            current_stream_gen = current_stream_gen.wrapping_add(1);
+                            active_stream = start_device_stream(
+                                &adb,
+                                serial,
+                                extra_adb_args.clone(),
+                                cli.package.clone(),
+                                current_stream_gen,
+                                tx.clone(),
+                            );
+                        }
+                        match res {
+                            Ok(()) => state.set_toast(
+                                Toast::success("Device logcat cleared"),
+                                DEFAULT_TOAST_DURATION,
+                            ),
                             Err(err) => state.set_toast(
                                 Toast::error(format!("Failed to clear logcat: {err}")),
                                 DEFAULT_TOAST_DURATION,
@@ -863,6 +897,8 @@ fn execute_ui_action(
             state.store.clear();
             state.adb_cmd_store.clear();
             state.adb_cmd_running = false;
+            state.adb_cmd_last = None;
+            state.adb_cmd_req_id = state.adb_cmd_req_id.wrapping_add(1);
             if state.stream_mode == StreamMode::AdbCommand {
                 state.stream_mode = StreamMode::Verbose;
                 state.prev_stream_mode = StreamMode::Verbose;
@@ -891,7 +927,7 @@ fn execute_ui_action(
                 DEFAULT_TOAST_DURATION,
             );
         }
-        UiAction::RunAdbCommand { command, req_id: _ } => {
+        UiAction::RunAdbCommand { command, req_id } => {
             if let Some(old_cmd) = adb_cmd_task.take() {
                 old_cmd.abort();
             }
@@ -902,13 +938,17 @@ fn execute_ui_action(
                     stderr_lines: Vec::new(),
                     exit_code: 0,
                 };
-                let _ = tx.send(AppEvent::AdbCommandFinished(Ok(result)));
+                let _ = tx.send(AppEvent::AdbCommandFinished {
+                    req_id,
+                    result: Ok(result),
+                });
                 return;
             }
             let Some(serial) = state.current_serial.clone() else {
-                let _ = tx.send(AppEvent::AdbCommandFinished(Err(
-                    "No device connected (press F5 to pick a device)".to_owned(),
-                )));
+                let _ = tx.send(AppEvent::AdbCommandFinished {
+                    req_id,
+                    result: Err("No device connected (press F5 to pick a device)".to_owned()),
+                });
                 return;
             };
             let adb_clone = Arc::clone(adb);
@@ -918,17 +958,21 @@ fn execute_ui_action(
                     .run_shell_command(&serial, &command)
                     .await
                     .map_err(|e| e.to_string());
-                let _ = tx_clone.send(AppEvent::AdbCommandFinished(res));
+                let _ = tx_clone.send(AppEvent::AdbCommandFinished {
+                    req_id,
+                    result: res,
+                });
             }));
         }
-        UiAction::FetchAdbCommandHelp { command, req_id: _ } => {
+        UiAction::FetchAdbCommandHelp { command, req_id } => {
             if let Some(old_cmd) = adb_cmd_task.take() {
                 old_cmd.abort();
             }
             let Some(serial) = state.current_serial.clone() else {
-                let _ = tx.send(AppEvent::AdbCommandFinished(Err(
-                    "No device connected (press F5 to pick a device)".to_owned(),
-                )));
+                let _ = tx.send(AppEvent::AdbCommandFinished {
+                    req_id,
+                    result: Err("No device connected (press F5 to pick a device)".to_owned()),
+                });
                 return;
             };
             let full_cmd = command.trim().to_owned();
@@ -936,8 +980,18 @@ fn execute_ui_action(
             let tx_clone = tx.clone();
             *adb_cmd_task = Some(tokio::spawn(async move {
                 let res = fetch_adb_help_sequential(&adb_clone, &serial, &full_cmd).await;
-                let _ = tx_clone.send(AppEvent::AdbCommandFinished(res));
+                let _ = tx_clone.send(AppEvent::AdbCommandFinished {
+                    req_id,
+                    result: res,
+                });
             }));
+        }
+        UiAction::AbortAdbCommand => {
+            if let Some(old_cmd) = adb_cmd_task.take() {
+                old_cmd.abort();
+            }
+            state.adb_cmd_running = false;
+            state.adb_cmd_req_id = state.adb_cmd_req_id.wrapping_add(1);
         }
         UiAction::ClearLogcat => {
             pending_batches.clear();
@@ -947,6 +1001,7 @@ fn execute_ui_action(
                     old.stop();
                 }
                 *current_stream_gen = current_stream_gen.wrapping_add(1);
+                let clear_gen = *current_stream_gen;
                 let adb_clone = Arc::clone(adb);
                 let tx_clone = tx.clone();
                 tokio::spawn(async move {
@@ -954,7 +1009,10 @@ fn execute_ui_action(
                         .clear_logcat(&serial)
                         .await
                         .map_err(|e| e.to_string());
-                    let _ = tx_clone.send(AppEvent::LogcatCleared(res));
+                    let _ = tx_clone.send(AppEvent::LogcatCleared {
+                        stream_gen: clear_gen,
+                        result: res,
+                    });
                 });
             }
         }

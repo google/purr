@@ -53,7 +53,7 @@ pub struct CliArgs {
         env = "PURR_ADB_PATH",
         default_value = "adb"
     )]
-    pub adb_path: PathBuf,
+    pub adb_path: String,
 
     /// Target Android device serial.
     #[arg(short = 's', long = "serial", env = "ANDROID_SERIAL")]
@@ -105,10 +105,22 @@ impl CliArgs {
                 Some(trimmed.to_owned())
             }
         });
-        if self.adb_path.to_str().is_some_and(|s| s.trim().is_empty()) {
-            self.adb_path = PathBuf::from("adb");
+        if self.adb_path.trim().is_empty() {
+            self.adb_path = "adb".to_owned();
+        } else {
+            self.adb_path = self.adb_path.trim().to_owned();
         }
         self
+    }
+
+    /// Returns the normalized `adb` binary path as a [`PathBuf`].
+    pub fn adb_path_buf(&self) -> PathBuf {
+        let trimmed = self.adb_path.trim();
+        if trimmed.is_empty() {
+            PathBuf::from("adb")
+        } else {
+            PathBuf::from(trimmed)
+        }
     }
 
     /// Returns `true` when `-f -` was explicitly passed to read logs from stdin.
@@ -236,7 +248,8 @@ mod tests {
         let args = CliArgs::parse_from(["purr"]).normalized();
         assert_eq!(args.query, "");
         assert!(!args.no_instructions);
-        assert_eq!(args.adb_path, PathBuf::from("adb"));
+        assert_eq!(args.adb_path, "adb");
+        assert_eq!(args.adb_path_buf(), PathBuf::from("adb"));
         assert_eq!(args.max_lines, None);
         assert!(args.file.is_none());
         assert!(args.package.is_none());
@@ -266,7 +279,8 @@ mod tests {
         assert_eq!(args.query, "tag:ActivityManager !noisy");
         assert!(args.no_instructions);
         assert_eq!(args.parsed_adb_args(), vec!["-b", "main", "-b", "crash"]);
-        assert_eq!(args.adb_path, PathBuf::from("/custom/adb"));
+        assert_eq!(args.adb_path, "/custom/adb");
+        assert_eq!(args.adb_path_buf(), PathBuf::from("/custom/adb"));
         assert_eq!(args.serial.as_deref(), Some("emulator-5554"));
         assert_eq!(args.file, Some(PathBuf::from("/tmp/log.txt")));
         assert_eq!(args.package.as_deref(), Some("com.example.app"));
@@ -285,9 +299,10 @@ mod tests {
 
     #[test]
     fn normalizes_empty_serial_and_adb_path() {
-        let args = CliArgs::parse_from(["purr", "-s", "   ", "-A", "  "]).normalized();
+        let args = CliArgs::parse_from(["purr", "-s", "   ", "-A", ""]).normalized();
         assert_eq!(args.serial, None);
-        assert_eq!(args.adb_path, PathBuf::from("adb"));
+        assert_eq!(args.adb_path, "adb");
+        assert_eq!(args.adb_path_buf(), PathBuf::from("adb"));
     }
 
     #[test]

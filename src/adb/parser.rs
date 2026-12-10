@@ -385,7 +385,8 @@ pub fn parse_devices_output(stdout: &str) -> Vec<DeviceInfo> {
             let _ = parts.next();
             DeviceState::Unauthorized
         } else {
-            DeviceState::from_adb_str(state_str)
+            let clean_state = sanitize_control_chars(state_str, false);
+            DeviceState::from_adb_str(&clean_state)
         };
 
         let mut info = DeviceInfo::new(serial, state);
@@ -404,7 +405,13 @@ pub fn parse_devices_output(stdout: &str) -> Vec<DeviceInfo> {
         }
         devices.push(info);
     }
-    devices.sort_by(|a, b| a.serial.cmp(&b.serial));
+    // Ready (`DeviceState::Device`) devices first so cursor 0 lands on a connectable device,
+    // then lexicographically by serial.
+    devices.sort_by(|a, b| {
+        let a_ready = matches!(a.state, DeviceState::Device);
+        let b_ready = matches!(b.state, DeviceState::Device);
+        b_ready.cmp(&a_ready).then_with(|| a.serial.cmp(&b.serial))
+    });
     devices
 }
 
@@ -542,36 +549,36 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_9_Pro devi
 ABC123                 unauthorized usb:1-1 transport_id:3
 DEF456                 recovery product:husky model:Pixel_8_Pro transport_id:4
 GHI789                 sideload
-JKL012                 bootloader
+JKL012                 boot\x1b[31mloader\x07
 NOP999                 no permissions (udev rules) usb:1-2 transport_id:5
 ";
         let devices = parse_devices_output(sample);
         assert_eq!(devices.len(), 7);
 
-        // Sorted lexicographically by serial.
-        assert_eq!(devices[0].serial, "192.168.1.5:5555");
-        assert_eq!(devices[0].state, DeviceState::Offline);
+        // Ready (`DeviceState::Device`) devices come first, then alphabetical by serial.
+        assert_eq!(devices[0].serial, "emulator-5554");
+        assert_eq!(devices[0].state, DeviceState::Device);
+        assert_eq!(devices[0].model.as_deref(), Some("Pixel_9_Pro"));
+        assert_eq!(devices[0].product.as_deref(), Some("sdk_gphone64_x86_64"));
 
-        assert_eq!(devices[1].serial, "ABC123");
-        assert_eq!(devices[1].state, DeviceState::Unauthorized);
+        assert_eq!(devices[1].serial, "192.168.1.5:5555");
+        assert_eq!(devices[1].state, DeviceState::Offline);
 
-        assert_eq!(devices[2].serial, "DEF456");
-        assert_eq!(devices[2].state, DeviceState::Recovery);
-        assert_eq!(devices[2].model.as_deref(), Some("Pixel_8_Pro"));
+        assert_eq!(devices[2].serial, "ABC123");
+        assert_eq!(devices[2].state, DeviceState::Unauthorized);
 
-        assert_eq!(devices[3].serial, "GHI789");
-        assert_eq!(devices[3].state, DeviceState::Sideload);
+        assert_eq!(devices[3].serial, "DEF456");
+        assert_eq!(devices[3].state, DeviceState::Recovery);
+        assert_eq!(devices[3].model.as_deref(), Some("Pixel_8_Pro"));
 
-        assert_eq!(devices[4].serial, "JKL012");
-        assert_eq!(devices[4].state, DeviceState::Unknown("bootloader".into()));
+        assert_eq!(devices[4].serial, "GHI789");
+        assert_eq!(devices[4].state, DeviceState::Sideload);
 
-        assert_eq!(devices[5].serial, "NOP999");
-        assert_eq!(devices[5].state, DeviceState::Unauthorized);
+        assert_eq!(devices[5].serial, "JKL012");
+        assert_eq!(devices[5].state, DeviceState::Unknown("bootloader".into()));
 
-        assert_eq!(devices[6].serial, "emulator-5554");
-        assert_eq!(devices[6].state, DeviceState::Device);
-        assert_eq!(devices[6].model.as_deref(), Some("Pixel_9_Pro"));
-        assert_eq!(devices[6].product.as_deref(), Some("sdk_gphone64_x86_64"));
+        assert_eq!(devices[6].serial, "NOP999");
+        assert_eq!(devices[6].state, DeviceState::Unauthorized);
     }
 
     #[test]

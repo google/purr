@@ -258,12 +258,17 @@ impl AppState {
         }
     }
 
-    /// Prunes evicted entry IDs from `selected_ids` and `bookmarks`.
+    /// Prunes evicted entry IDs from `selected_ids` (against `active_store`) and `bookmarks`
+    /// (against the logcat `store`).
     pub fn prune_evicted_ids(&mut self) {
         if !self.selected_ids.is_empty() {
-            let store = &self.store;
+            let active = if self.stream_mode == StreamMode::AdbCommand {
+                &self.adb_cmd_store
+            } else {
+                &self.store
+            };
             self.selected_ids
-                .retain(|&id| store.get_by_id(id).is_some());
+                .retain(|&id| active.get_by_id(id).is_some());
         }
         if !self.bookmarks.is_empty() {
             let store = &self.store;
@@ -279,6 +284,8 @@ impl AppState {
                 self.prev_stream_mode = mode;
             }
         }
+        self.selected_ids.clear();
+        self.scroll_lock = false;
         self.set_query(preset.query.clone(), true);
         self.set_toast(
             Toast::info(format!("Applied preset '{}'", preset.name)),

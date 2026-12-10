@@ -140,10 +140,7 @@ pub fn compute_dedup_hash(level: LogLevel, tag: &str, message: &str) -> u64 {
     hash
 }
 
-/// Strips ANSI escape sequences (CSI, OSC, 2-byte ESC) and non-printable ASCII control bytes
-/// (preserving `\t`) so continuation messages and dedup hashes are never polluted by terminal
-/// escape codes.
-pub fn strip_ansi_and_controls(input: &str) -> String {
+fn strip_ansi_inner(input: &str, single_line: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -155,16 +152,19 @@ pub fn strip_ansi_and_controls(input: &str) -> String {
                 break;
             }
             match bytes[i] {
+                // CSI: ESC [ (parameter/intermediate bytes 0x20..=0x3f)* final byte 0x40..=0x7e
                 b'[' => {
                     i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
                         i += 1;
                     }
-                    if i < bytes.len() {
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
                         i += 1;
                     }
                 }
-                b']' => {
+                // OSC (ESC ]) and string sequences DCS/APC/PM/SOS (ESC P / _ / ^ / X)
+                // terminated by BEL (0x07) or ST (ESC \)
+                b']' | b'P' | b'_' | b'^' | b'X' => {
                     i += 1;
                     while i < bytes.len() {
                         if bytes[i] == 0x07 {
@@ -178,8 +178,11 @@ pub fn strip_ansi_and_controls(input: &str) -> String {
                         i += 1;
                     }
                 }
+                // Unknown 2-byte ESC sequence: advance by a full UTF-8 character so we never
+                // land mid-codepoint on multi-byte sequences like `\x1bé`.
                 _ => {
-                    i += 1;
+                    let step = input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    i += step;
                 }
             }
             continue;
@@ -187,12 +190,31 @@ pub fn strip_ansi_and_controls(input: &str) -> String {
 
         let ch = input[i..].chars().next().unwrap();
         i += ch.len_utf8();
-        if ch == '\t' || !ch.is_control() {
+        if single_line {
+            if matches!(ch, '\t' | '\r' | '\n') {
+                out.push(' ');
+            } else if !ch.is_control() {
+                out.push(ch);
+            }
+        } else if ch == '\t' || !ch.is_control() {
             out.push(ch);
         }
     }
 
     out
+}
+
+/// Strips ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS, 2-byte ESC) and non-printable
+/// ASCII/C1 control chars (preserving `\t`) so continuation messages and dedup hashes are
+/// never polluted by terminal escape codes. UTF-8 safe for arbitrary byte sequences.
+pub fn strip_ansi_and_controls(input: &str) -> String {
+    strip_ansi_inner(input, false)
+}
+
+/// Strips ANSI escape sequences and control characters, replacing `\t`, `\r`, and `\n` with
+/// spaces for safe single-line UI chrome (headers, toasts, pills).
+pub fn strip_ansi_single_line(input: &str) -> String {
+    strip_ansi_inner(input, true)
 }
 
 /// Parses an Android logcat timestamp (`MM-DD HH:MM:SS.mmm` or `YYYY-MM-DD HH:MM:SS.mmm`,
@@ -305,8 +327,9 @@ impl LogEntry {
     }
 
     /// Constructs an unstructured raw line entry (e.g., separator banners or ADB shell output).
+    /// Computes `dedup_hash` on ANSI/control-stripped text while preserving `raw`.
     pub fn raw_line(id: u64, raw: String) -> Self {
-        let message = raw.clone();
+        let message = strip_ansi_and_controls(&raw);
         Self::new(
             id,
             None,
@@ -680,9 +703,15 @@ pub enum AppEvent {
     },
     DevicesLoaded(Result<Vec<DeviceInfo>, String>),
     DeviceInfoLoaded(Result<DeviceInfo, String>),
-    AdbCommandFinished(Result<AdbCommandResult, String>),
+    AdbCommandFinished {
+        req_id: u64,
+        result: Result<AdbCommandResult, String>,
+    },
     BugreportFinished(Result<PathBuf, String>),
-    LogcatCleared(Result<(), String>),
+    LogcatCleared {
+        stream_gen: u64,
+        result: Result<(), String>,
+    },
     PackagePidsResolved {
         serial: String,
         package: String,
@@ -792,5 +821,21 @@ mod tests {
         assert_eq!(cont.message, "\tat com.example.Main.run(Main.kt:12)");
         assert_eq!(cont.dedup_hash, cont_plain.dedup_hash);
         assert!(cont.level.matches_stream(StreamMode::Error));
+    }
+
+    #[test]
+    fn strip_ansi_handles_utf8_esc_and_dcs_apc_without_panicking() {
+        assert_eq!(strip_ansi_and_controls("\x1béhello"), "hello");
+        assert_eq!(
+            strip_ansi_and_controls("before\x1bP1$r0m\x1b\\mid\x1b_apc\x1b\\after"),
+            "beforemidafter"
+        );
+        assert_eq!(
+            strip_ansi_single_line("\x1b[31merr\tline\r\nnext\x1b[0m"),
+            "err line  next"
+        );
+        let a = LogEntry::raw_line(1, "\x1b[32mhello\x1b[0m".into());
+        let b = LogEntry::raw_line(2, "hello".into());
+        assert_eq!(a.dedup_hash, b.dedup_hash);
     }
 }

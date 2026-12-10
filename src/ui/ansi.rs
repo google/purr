@@ -99,17 +99,21 @@ pub fn parse_ansi_line_with_color(
     spans
 }
 
-/// Maps byte ranges computed on `original` (which may contain `\t` or ANSI/control bytes)
-/// to byte offsets in the tab-expanded, ANSI-stripped display text emitted by `parse_ansi_line`.
+/// Maps byte ranges computed on `original` (which may contain `\t`, ANSI escapes, or C0/C1
+/// control bytes) to byte offsets in the tab-expanded, ANSI-stripped display text emitted by
+/// `parse_ansi_line`. UTF-8 safe for arbitrary byte sequences (including `\x1bé`).
 pub fn remap_match_spans_for_display(
     original: &str,
     ranges: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
-    if ranges.is_empty() || !original.contains('\t') && !original.contains('\x1b') {
+    if ranges.is_empty()
+        || !original
+            .chars()
+            .any(|c| c == '\x1b' || c == '\t' || c.is_control())
+    {
         return ranges.to_vec();
     }
 
-    // Build byte-index mapping: orig_byte -> display_byte.
     let mut map = vec![0usize; original.len() + 1];
     let mut display_pos = 0usize;
     let bytes = original.as_bytes();
@@ -120,6 +124,7 @@ pub fn remap_match_spans_for_display(
         if bytes[i] == b'\x1b' {
             i += 1;
             if i < bytes.len() {
+                map[i] = display_pos;
                 match bytes[i] {
                     b'[' => {
                         i += 1;
@@ -150,8 +155,17 @@ pub fn remap_match_spans_for_display(
                         }
                     }
                     _ => {
-                        map[i] = display_pos;
-                        i += 1;
+                        let step = original[i..]
+                            .chars()
+                            .next()
+                            .map(|c| c.len_utf8())
+                            .unwrap_or(1);
+                        for k in 0..step {
+                            if i + k < bytes.len() {
+                                map[i + k] = display_pos;
+                            }
+                        }
+                        i += step;
                     }
                 }
             }
@@ -376,12 +390,28 @@ mod tests {
     }
 
     #[test]
-    fn remaps_highlight_spans_across_tabs() {
+    fn remaps_highlight_spans_across_tabs_ansi_and_utf8_esc() {
         let orig = "\tat com.example.Main.crash(Main.java:42)";
         let idx = orig.find("crash").unwrap();
         let remapped = remap_match_spans_for_display(orig, &[(idx, idx + 5)]);
         let display = "    at com.example.Main.crash(Main.java:42)";
         assert_eq!(&display[remapped[0].0..remapped[0].1], "crash");
+
+        // Must never panic on ESC followed by multi-byte UTF-8 (`\x1bé`)
+        let esc_utf8 = "\x1bé crash here";
+        let c_idx = esc_utf8.find("crash").unwrap();
+        let remapped_utf8 = remap_match_spans_for_display(esc_utf8, &[(c_idx, c_idx + 5)]);
+        assert_eq!(remapped_utf8, vec![(1, 6)]);
+
+        // Embedded SGR colors remap accurately to plain display text
+        let sgr = "hello \x1b[31mworld\x1b[0m [tag]";
+        let w_idx = sgr.find("world").unwrap();
+        let t_idx = sgr.find("[tag]").unwrap();
+        let remapped_sgr =
+            remap_match_spans_for_display(sgr, &[(w_idx, w_idx + 5), (t_idx, t_idx + 5)]);
+        let plain = "hello world [tag]";
+        assert_eq!(&plain[remapped_sgr[0].0..remapped_sgr[0].1], "world");
+        assert_eq!(&plain[remapped_sgr[1].0..remapped_sgr[1].1], "[tag]");
     }
 
     #[test]

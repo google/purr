@@ -35,7 +35,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::engine::compute_match_spans;
 use crate::model::{
-    strip_ansi_and_controls, ConnectionState, DeviceState, LogEntry, LogLevel, PreviewMode,
+    strip_ansi_single_line, ConnectionState, DeviceState, LogEntry, LogLevel, PreviewMode,
     SortMode, StreamMode, Toast, ToastLevel,
 };
 use crate::ui::ansi::{apply_highlight_spans, parse_ansi_line, remap_match_spans_for_display};
@@ -94,10 +94,13 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &AppState) {
 }
 
 fn effective_toast(state: &AppState) -> Option<Toast> {
+    if let Some(ref toast) = state.toast {
+        return Some(toast.clone());
+    }
     if let Some(ref err) = state.parsed_query.error {
         return Some(Toast::error(format!("Query error: {err}")));
     }
-    state.toast.clone()
+    None
 }
 
 fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
@@ -109,7 +112,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
         ConnectionState::Connected(serial) => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_info)));
             left.push(Span::styled(
-                strip_ansi_and_controls(serial),
+                strip_ansi_single_line(serial),
                 bg.fg(palette.header_fg).add_modifier(Modifier::BOLD),
             ));
         }
@@ -119,11 +122,11 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
             last_error,
         } => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_warn)));
-            let clean_serial = strip_ansi_and_controls(serial);
+            let clean_serial = strip_ansi_single_line(serial);
             let label = match last_error {
                 Some(err) if !err.is_empty() => format!(
                     "{clean_serial} (retry #{attempt}: {})",
-                    truncate_with_ellipsis(&strip_ansi_and_controls(err), 24)
+                    truncate_with_ellipsis(&strip_ansi_single_line(err), 24)
                 ),
                 _ => format!("{clean_serial} (retry #{attempt})"),
             };
@@ -132,7 +135,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
         ConnectionState::Disconnected(msg) => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_error)));
             left.push(Span::styled(
-                strip_ansi_and_controls(msg),
+                strip_ansi_single_line(msg),
                 bg.fg(palette.level_error),
             ));
         }
@@ -146,7 +149,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
                 bg.fg(palette.accent).add_modifier(Modifier::BOLD),
             ));
             left.push(Span::styled(
-                strip_ansi_and_controls(name),
+                strip_ansi_single_line(name),
                 bg.fg(palette.header_fg).add_modifier(Modifier::BOLD),
             ));
         }
@@ -219,7 +222,10 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
         push_pill("TRIM".to_owned(), palette.level_warn);
     }
     if let Some(ref pkg) = state.package_name {
-        push_pill(format!("PKG:{pkg}"), palette.accent);
+        push_pill(
+            format!("PKG:{}", strip_ansi_single_line(pkg)),
+            palette.accent,
+        );
     }
     if !state.bookmarks.is_empty() {
         push_pill(format!("BM:{}", state.bookmarks.len()), palette.bookmark_fg);
@@ -339,11 +345,17 @@ fn render_log_viewport(
             let spin = BRAILLE_SPINNER[state.spinner_tick % BRAILLE_SPINNER.len()];
             let msg = if state.adb_cmd_running {
                 match &state.adb_cmd_last {
-                    Some(cmd) => format!(" {spin} Running `adb shell {cmd}`…"),
+                    Some(cmd) => format!(
+                        " {spin} Running `adb shell {}`…",
+                        strip_ansi_single_line(cmd)
+                    ),
                     None => format!(" {spin} Running ADB command…"),
                 }
             } else if let Some(ref serial) = state.current_serial {
-                format!(" {spin} Waiting for logs from {serial}…")
+                format!(
+                    " {spin} Waiting for logs from {}…",
+                    strip_ansi_single_line(serial)
+                )
             } else {
                 format!(" {spin} Waiting for logs…")
             };
@@ -361,13 +373,20 @@ fn render_log_viewport(
         return;
     }
 
-    let start = state
-        .scroll_offset
-        .min(state.filtered.len().saturating_sub(1));
     let (render_start, render_end) = if state.line_wrap {
         compute_wrapped_window(state, store, content_area.width as usize, visible_rows)
     } else {
-        (start, (start + visible_rows).min(state.filtered.len()))
+        // Clamp start directly around selected_index & actual visible_rows so cursor is
+        // guaranteed visible on the very first frame after F9/F10/Ctrl-P/resize.
+        let max_start = state.filtered.len().saturating_sub(visible_rows);
+        let mut clamped = state.scroll_offset.min(max_start);
+        if state.selected_index < clamped {
+            clamped = state.selected_index;
+        } else if state.selected_index >= clamped + visible_rows {
+            clamped = (state.selected_index + 1).saturating_sub(visible_rows);
+        }
+        clamped = clamped.min(max_start);
+        (clamped, (clamped + visible_rows).min(state.filtered.len()))
     };
     let any_bookmarks = state.stream_mode != StreamMode::AdbCommand && !state.bookmarks.is_empty();
     let show_unique_col = state.unique_mode && state.stream_mode != StreamMode::AdbCommand;
@@ -547,9 +566,9 @@ fn render_column_header(
         match &state.adb_cmd_last {
             Some(cmd) if state.adb_cmd_running => format!(
                 "   ADB SHELL OUTPUT — {} (running…)",
-                strip_ansi_and_controls(cmd)
+                strip_ansi_single_line(cmd)
             ),
-            Some(cmd) => format!("   ADB SHELL OUTPUT — {}", strip_ansi_and_controls(cmd)),
+            Some(cmd) => format!("   ADB SHELL OUTPUT — {}", strip_ansi_single_line(cmd)),
             None => "   ADB SHELL OUTPUT".to_owned(),
         }
     } else {
@@ -820,7 +839,7 @@ fn clip_spans_with_ellipsis(
     let budget = max_cols.saturating_sub(1);
     let mut out = Vec::new();
     let mut used = 0usize;
-    for span in spans {
+    'outer: for span in spans {
         if used >= budget {
             break;
         }
@@ -828,7 +847,10 @@ fn clip_spans_with_ellipsis(
         for ch in span.content.chars() {
             let w = ch.width().unwrap_or(1);
             if used + w > budget {
-                break;
+                if !piece.is_empty() {
+                    out.push(Span::styled(piece, span.style));
+                }
+                break 'outer;
             }
             piece.push(ch);
             used += w;
@@ -978,8 +1000,23 @@ fn render_preview_pane(
         .collect();
 
     let visible = content_area.height as usize;
-    let default_center = target_pos.saturating_sub(visible / 2);
-    let max_scroll = lines.len().saturating_sub(visible);
+    let (target_visual_row, total_visual_rows) = if state.line_wrap {
+        let w = (content_area.width as usize).max(1);
+        let mut total = 0usize;
+        let mut target_row = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if idx == target_pos {
+                target_row = total;
+            }
+            let line_w: usize = line.spans.iter().map(|s| s.content.width()).sum();
+            total += line_w.max(1).div_ceil(w);
+        }
+        (target_row, total)
+    } else {
+        (target_pos, lines.len())
+    };
+    let default_center = target_visual_row.saturating_sub(visible / 2);
+    let max_scroll = total_visual_rows.saturating_sub(visible);
     state.last_preview_max_scroll.set(max_scroll);
     let scroll = if state.preview_jump_bottom {
         max_scroll
@@ -1019,9 +1056,16 @@ fn render_search_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palett
     let total_width = area.width as usize;
 
     let toast_opt = effective_toast(state);
-    // Reserve up to half the bar (or remaining space) for a truncated inline toast so it never vanishes.
-    let toast_budget = if toast_opt.is_some() && total_width >= 24 {
-        (total_width / 2).max(16)
+    // Give generous toast width when query is short/empty, and truncate with `…` instead of dropping.
+    let query_min_width = if state.query.is_empty() {
+        16usize
+    } else {
+        state.query.width().min(total_width / 2)
+    };
+    let toast_budget = if toast_opt.is_some() && total_width >= 20 {
+        total_width
+            .saturating_sub(prompt_width + query_min_width + 2)
+            .max(total_width / 2)
     } else {
         0
     };
@@ -1035,7 +1079,7 @@ fn render_search_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palett
             ToastLevel::Warning => ("⚠ ", palette.toast_warn),
             ToastLevel::Error => ("✗ ", palette.toast_error),
         };
-        let clean_msg = strip_ansi_and_controls(&t.message);
+        let clean_msg = strip_ansi_single_line(&t.message);
         let msg_budget = toast_budget.saturating_sub(icon.width() + 2).max(1);
         let clipped = truncate_with_ellipsis(&clean_msg, msg_budget);
         Some(Span::styled(
@@ -1219,7 +1263,7 @@ fn render_device_picker_modal(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                strip_ansi_and_controls(&state.device_picker_filter),
+                strip_ansi_single_line(&state.device_picker_filter),
                 Style::default().fg(palette.text_primary),
             ),
         ]),
@@ -1260,10 +1304,10 @@ fn render_device_picker_modal(
                 DeviceState::Offline | DeviceState::Unauthorized => palette.level_error,
                 _ => palette.level_warn,
             };
-            let clean_serial = strip_ansi_and_controls(&dev.serial);
-            let clean_state = strip_ansi_and_controls(dev.state.as_str());
-            let clean_model = strip_ansi_and_controls(dev.model.as_deref().unwrap_or("-"));
-            let clean_sdk = strip_ansi_and_controls(dev.sdk.as_deref().unwrap_or("-"));
+            let clean_serial = strip_ansi_single_line(&dev.serial);
+            let clean_state = strip_ansi_single_line(dev.state.as_str());
+            let clean_model = strip_ansi_single_line(dev.model.as_deref().unwrap_or("-"));
+            let clean_sdk = strip_ansi_single_line(dev.sdk.as_deref().unwrap_or("-"));
             let active_marker = if state.current_serial.as_deref() == Some(dev.serial.as_str()) {
                 " [active]"
             } else {
@@ -1296,8 +1340,12 @@ fn render_device_picker_modal(
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
+    let footer = truncate_with_ellipsis(
         "Type to filter · ↑/↓ Navigate · Enter Connect · F5/Ctrl-R Refresh · Esc Close",
+        inner.width as usize,
+    );
+    lines.push(Line::from(Span::styled(
+        footer,
         Style::default().fg(palette.text_muted),
     )));
 
@@ -1366,7 +1414,11 @@ fn render_history_modal(
                 Style::default().fg(palette.text_primary)
             };
             lines.push(Line::from(Span::styled(
-                format!("{} {item}", if is_selected { "▎" } else { " " }),
+                format!(
+                    "{} {}",
+                    if is_selected { "▎" } else { " " },
+                    strip_ansi_single_line(item)
+                ),
                 style,
             )));
         }
@@ -1628,8 +1680,14 @@ fn render_presets_modal(
             Style::default().fg(palette.text_muted),
         )));
     } else {
-        for (idx, preset) in state.presets.iter().enumerate() {
-            let is_selected = idx == state.presets_modal_index;
+        let max_items = inner.height.saturating_sub(2).max(1) as usize;
+        let selected = state
+            .presets_modal_index
+            .min(state.presets.len().saturating_sub(1));
+        let start = selected.saturating_sub(max_items.saturating_sub(1));
+        for (offset, preset) in state.presets.iter().skip(start).take(max_items).enumerate() {
+            let idx = start + offset;
+            let is_selected = idx == selected;
             let row_style = if is_selected {
                 Style::default()
                     .bg(palette.cursor_bg)
@@ -1638,22 +1696,23 @@ fn render_presets_modal(
             } else {
                 Style::default().fg(palette.text_primary)
             };
-            let stream_label = preset.stream.as_deref().unwrap_or("keep");
-            let desc = preset.description.as_deref().unwrap_or("");
+            let stream_label = strip_ansi_single_line(preset.stream.as_deref().unwrap_or("keep"));
+            let name = strip_ansi_single_line(&preset.name);
+            let desc = strip_ansi_single_line(preset.description.as_deref().unwrap_or(""));
             lines.push(Line::from(vec![
                 Span::styled(
                     if is_selected { "▎ " } else { "  " },
                     row_style.fg(palette.accent),
                 ),
                 Span::styled(
-                    format!("{:<12} ", truncate_with_ellipsis(&preset.name, 12)),
+                    format!("{:<12} ", truncate_with_ellipsis(&name, 12)),
                     row_style.fg(palette.level_warn),
                 ),
                 Span::styled(
-                    format!("[{stream_label:<7}] "),
+                    format!("[{:<7}] ", truncate_with_ellipsis(&stream_label, 7)),
                     row_style.fg(palette.accent),
                 ),
-                Span::styled(desc.to_owned(), row_style),
+                Span::styled(desc, row_style),
             ]));
         }
     }

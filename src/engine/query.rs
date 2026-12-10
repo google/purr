@@ -206,19 +206,30 @@ fn try_scan_regex(input: &str, start: usize) -> Option<(String, String, usize)> 
                 i += 1 + ch.len_utf8();
             }
         } else if bytes[i] == b'/' {
-            // First unescaped `/`: must be followed only by optional flags (`i`, `m`, `s`)
-            // and then whitespace or EOF. Any other trailing characters (e.g. `/system/bin` or
-            // `/data/sms/`) reject regex parsing so Unix paths stay literal substrings.
+            // Empty pattern (`//` or `//i`) is not a regex; treat as literal Exact `"//"`.
+            if pattern.is_empty() {
+                return None;
+            }
+            // First unescaped `/`: must be followed only by a valid subset of unique flags
+            // (`i`, `m`, `s` — no duplicate flag letters like `/data/sms` or `/data/mms`)
+            // and then whitespace or EOF. Any other trailing characters reject regex parsing
+            // so Unix paths stay literal substrings.
             let mut j = i + 1;
             let mut flags = String::new();
+            let mut seen_flags: u8 = 0;
             while j < len && !bytes[j].is_ascii_whitespace() {
-                match bytes[j] {
-                    b'i' | b'm' | b's' => {
-                        flags.push(bytes[j] as char);
-                        j += 1;
-                    }
+                let bit = match bytes[j] {
+                    b'i' => 1u8,
+                    b'm' => 2u8,
+                    b's' => 4u8,
                     _ => return None,
+                };
+                if (seen_flags & bit) != 0 {
+                    return None;
                 }
+                seen_flags |= bit;
+                flags.push(bytes[j] as char);
+                j += 1;
             }
             return Some((pattern, flags, j));
         } else {
@@ -441,15 +452,15 @@ fn parse_token_clause(token: RawToken<'_>, error_slot: &mut Option<String>) -> O
 }
 
 /// Parses a search query supporting exact-by-default substring terms (`term`, `'exact`,
-/// `"quoted"`), `|` OR groups, `^prefix` / `suffix$` anchors, opt-in fuzzy terms (`~term`),
-/// `!negation`, `tag:<name>`, `pid:<num>`, `tid:<num>`, `level:<lvl>` (or `>=<lvl>`),
-/// `pkg:<name>`, and `/regex/[ims]`.
+/// `"quoted"`), CNF `|` OR groups (`a | b !c` => `(a OR b) AND !c`, matching `fzf --exact`),
+/// `^prefix` / `suffix$` anchors, opt-in fuzzy terms (`~term`), `!negation`, `tag:<name>`,
+/// `pid:<num>`, `tid:<num>`, `level:<lvl>` (or `>=<lvl>`), `pkg:<name>`, and `/regex/[ims]`.
 pub fn parse_query(input: &str) -> ParsedQuery {
     let mut parsed = ParsedQuery {
         raw: input.to_owned(),
         clauses: Vec::new(),
         error: None,
-        or_groups: Vec::new(),
+        and_groups: Vec::new(),
     };
 
     let tokens = tokenize(input);
@@ -466,27 +477,35 @@ pub fn parse_query(input: &str) -> ParsedQuery {
         return parsed;
     }
 
-    let mut current_group: Vec<QueryClause> = Vec::new();
+    // CNF parsing (`|` binds tighter than space-AND, matching v2 `fzf --exact`):
+    // `crash | anr !spam` => `and_groups = [[crash, anr], [!spam]]`.
+    let mut expect_or_rhs = false;
     for token in tokens {
         if !token.negated && !token.whole_quoted && !token.is_regex && token.body == "|" {
-            if !current_group.is_empty() {
-                parsed.or_groups.push(std::mem::take(&mut current_group));
+            if !parsed.and_groups.is_empty() {
+                expect_or_rhs = true;
             }
             continue;
         }
         if let Some(clause) = parse_token_clause(token, &mut parsed.error) {
             parsed.clauses.push(clause.clone());
-            current_group.push(clause);
+            if expect_or_rhs {
+                if let Some(last) = parsed.and_groups.last_mut() {
+                    last.push(clause);
+                } else {
+                    parsed.and_groups.push(vec![clause]);
+                }
+                expect_or_rhs = false;
+            } else {
+                parsed.and_groups.push(vec![clause]);
+            }
         }
     }
-    if !current_group.is_empty() {
-        parsed.or_groups.push(current_group);
-    }
 
-    // If only 0 or 1 non-empty group resulted (e.g. trailing `Foo |` while typing),
+    // If no group actually contains an OR branch (e.g. trailing `Foo |` while typing),
     // collapse back to the single-group fast path.
-    if parsed.or_groups.len() <= 1 {
-        parsed.or_groups.clear();
+    if !parsed.and_groups.iter().any(|g| g.len() > 1) {
+        parsed.and_groups.clear();
     }
 
     parsed
@@ -512,6 +531,8 @@ enum TagTokenMatch {
     NegatedTag,
     /// Bare unnegated `<target>` (or `'<target>` / `"<target>"`).
     BarePositive,
+    /// Bare negated `!<target>` (or `!'<target>` / `!"<target>"`).
+    BareNegated,
 }
 
 fn classify_tag_token(token: &RawToken<'_>, target_lower: &str) -> Option<TagTokenMatch> {
@@ -530,21 +551,25 @@ fn classify_tag_token(token: &RawToken<'_>, target_lower: &str) -> Option<TagTok
             return None;
         }
     }
-    if !token.negated {
-        let bare = if token.whole_quoted {
-            token.body.as_str()
+    let bare = if token.whole_quoted {
+        token.body.as_str()
+    } else {
+        token.body.strip_prefix('\'').unwrap_or(token.body.as_str())
+    };
+    if bare.to_lowercase() == target_lower {
+        return Some(if token.negated {
+            TagTokenMatch::BareNegated
         } else {
-            token.body.strip_prefix('\'').unwrap_or(token.body.as_str())
-        };
-        if bare.to_lowercase() == target_lower {
-            return Some(TagTokenMatch::BarePositive);
-        }
+            TagTokenMatch::BarePositive
+        });
     }
     None
 }
 
 /// Adds `tag:<tag>` to `query` if not already present (Ctrl-Alt-S).
-/// If `!tag:<tag>` was present, it is replaced with `tag:<tag>`.
+/// If `!tag:<tag>` or bare `!<tag>` was present, it is replaced with `tag:<tag>`.
+/// Returns `query` unchanged (preserving whitespace) if `tag:<tag>` is already present and
+/// no conflicting negated token was removed.
 pub fn add_tag_to_query(query: &str, tag: &str) -> String {
     let tag = tag.trim();
     if tag.is_empty() {
@@ -555,6 +580,7 @@ pub fn add_tag_to_query(query: &str, tag: &str) -> String {
     let tokens = tokenize(query);
     let mut kept: Vec<&str> = Vec::with_capacity(tokens.len() + 1);
     let mut already_positive = false;
+    let mut removed_negated = false;
 
     for tok in &tokens {
         match classify_tag_token(tok, &target_lower) {
@@ -562,11 +588,16 @@ pub fn add_tag_to_query(query: &str, tag: &str) -> String {
                 already_positive = true;
                 kept.push(tok.raw);
             }
-            Some(TagTokenMatch::NegatedTag) => {
-                // Drop conflicting negated `!tag:<tag>`.
+            Some(TagTokenMatch::NegatedTag | TagTokenMatch::BareNegated) => {
+                // Drop conflicting negated `!tag:<tag>` or bare `!<tag>`.
+                removed_negated = true;
             }
             Some(TagTokenMatch::BarePositive) | None => kept.push(tok.raw),
         }
+    }
+
+    if already_positive && !removed_negated {
+        return query.to_owned();
     }
 
     let formatted = format_tag_token(false, tag);
@@ -601,7 +632,7 @@ pub fn toggle_negated_tag_in_query(query: &str, tag: &str) -> String {
             ) => {
                 removed_existing = true;
             }
-            None => kept.push(tok.raw),
+            Some(TagTokenMatch::BareNegated) | None => kept.push(tok.raw),
         }
     }
 

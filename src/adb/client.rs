@@ -18,9 +18,11 @@
 //! explicit `.arg(...)` / `.args(...)` vectors and `.kill_on_drop(true)`. There is ZERO
 //! host shell (`sh -c`, `cmd /C`, `eval`) anywhere in this module.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -57,6 +59,10 @@ const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
 /// Grace period before declaring an idle stream (with no `waiting for device` on stderr) connected.
 const IDLE_CONNECTED_GRACE: Duration = Duration::from_millis(250);
+
+/// Process-wide monotonic sequence counter ensuring concurrent `capture_bugreport` calls
+/// in the same second never collide on the same target filename.
+static BUGREPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Production [`AdbClient`] invoking the real `adb` binary via `tokio::process::Command`.
 #[derive(Debug, Clone)]
@@ -347,13 +353,18 @@ impl AdbClient for RealAdbClient {
                     )
                 })?;
 
-            // Collision-safe filename selection so concurrent/same-second captures never clobber.
+            // Atomic sequence-numbered filename selection so concurrent same-second captures
+            // never race on the same path and clobber each other.
             let base_stem = format!("bugreport_{safe_model}_{safe_serial}_{ts}");
-            let mut target_path = output_dir.join(format!("{base_stem}.zip"));
-            let mut suffix = 1u32;
+            let mut seq = BUGREPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut target_path = if seq == 1 {
+                output_dir.join(format!("{base_stem}.zip"))
+            } else {
+                output_dir.join(format!("{base_stem}_{seq}.zip"))
+            };
             while tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                target_path = output_dir.join(format!("{base_stem}_{suffix}.zip"));
-                suffix = suffix.saturating_add(1);
+                seq = BUGREPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+                target_path = output_dir.join(format!("{base_stem}_{seq}.zip"));
             }
 
             // Intentionally omit `kill_on_drop(true)` so quitting purr does not SIGKILL an
@@ -381,9 +392,16 @@ impl AdbClient for RealAdbClient {
                 );
             }
 
-            if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-                bail!(
+            let meta = tokio::fs::metadata(&target_path).await.with_context(|| {
+                format!(
                     "adb bugreport exited 0 but output file was not created at {}: {}",
+                    target_path.display(),
+                    combine_stdout_stderr(&stdout, &stderr)
+                )
+            })?;
+            if !meta.is_file() || meta.len() == 0 {
+                bail!(
+                    "adb bugreport produced invalid or empty output at {}: {}",
                     target_path.display(),
                     combine_stdout_stderr(&stdout, &stderr)
                 );
@@ -466,13 +484,39 @@ fn combine_stdout_stderr(stdout: &str, stderr: &str) -> String {
     }
 }
 
+/// Parses the sub-second fractional digits of a logcat timestamp into nanoseconds (`0..10^9`).
+fn parse_subsec_nanos(ts: &str) -> Option<u32> {
+    let (_, frac) = ts.rsplit_once('.')?;
+    if !(3..=9).contains(&frac.len()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut val = frac.parse::<u32>().ok()?;
+    for _ in frac.len()..9 {
+        val = val.saturating_mul(10);
+    }
+    Some(val)
+}
+
+/// Compares two logcat timestamps at full nanosecond precision (`-v threadtime`/`usec`/`nsec`).
+fn compare_logcat_timestamps(a: &str, b: &str) -> Option<CmpOrdering> {
+    let a_ms = parse_timestamp_ms(a)?;
+    let b_ms = parse_timestamp_ms(b)?;
+    match a_ms.cmp(&b_ms) {
+        CmpOrdering::Equal => {
+            let a_ns = parse_subsec_nanos(a).unwrap_or(0);
+            let b_ns = parse_subsec_nanos(b).unwrap_or(0);
+            Some(a_ns.cmp(&b_ns))
+        }
+        ord => Some(ord),
+    }
+}
+
 /// Tracks raw lines emitted at the most recent valid logcat timestamp so reconnecting with
 /// inclusive `adb logcat -T <last_ts>` never replays already-emitted boundary lines.
 #[derive(Debug, Default)]
 struct BoundaryDeduper {
     last_valid_ts: Option<String>,
-    last_valid_ts_ms: Option<i64>,
-    /// Multiset of raw lines emitted at `last_valid_ts` (counts handle identical lines in the same ms).
+    /// Multiset of raw lines emitted at `last_valid_ts` (counts handle identical lines in the same ts).
     emitted_at_last_ts: HashMap<String, usize>,
     /// Remaining boundary duplicates to suppress on the current reconnected stream.
     pending_skip: HashMap<String, usize>,
@@ -480,10 +524,8 @@ struct BoundaryDeduper {
 
 impl BoundaryDeduper {
     fn new(initial_ts: Option<String>) -> Self {
-        let initial_ms = initial_ts.as_deref().and_then(parse_timestamp_ms);
         Self {
             last_valid_ts: initial_ts,
-            last_valid_ts_ms: initial_ms,
             emitted_at_last_ts: HashMap::new(),
             pending_skip: HashMap::new(),
         }
@@ -504,8 +546,8 @@ impl BoundaryDeduper {
     }
 
     /// Returns `true` if `entry` is a replayed boundary duplicate that should be skipped.
-    /// Otherwise records `entry` as emitted (advancing `last_valid_ts` monotonically) and
-    /// returns `false`.
+    /// Otherwise records `entry` as emitted (advancing `last_valid_ts` monotonically at full
+    /// sub-millisecond precision) and returns `false`.
     fn should_skip_and_record(&mut self, entry: &LogEntry) -> bool {
         if !self.pending_skip.is_empty() {
             if entry.timestamp.as_deref() == self.last_valid_ts.as_deref() {
@@ -524,17 +566,17 @@ impl BoundaryDeduper {
 
         if let Some(ref ts) = entry.timestamp {
             if validate_logcat_timestamp(ts) {
-                let new_ms = entry.timestamp_ms.or_else(|| parse_timestamp_ms(ts));
-                // Advance `last_valid_ts` monotonically (`>=`) so out-of-order older logcat
-                // ring buffers (e.g. crash/events interleaved with main) never regress `-T`.
-                let is_older = match (self.last_valid_ts_ms, new_ms) {
-                    (Some(prev), Some(curr)) => curr < prev,
-                    _ => false,
-                };
+                // Advance `last_valid_ts` monotonically (`>=`) at full sub-millisecond precision
+                // so out-of-order older logcat ring buffers or `-v usec`/`-v nsec` timestamps
+                // never regress `-T`.
+                let is_older = self
+                    .last_valid_ts
+                    .as_deref()
+                    .and_then(|prev| compare_logcat_timestamps(ts, prev))
+                    == Some(CmpOrdering::Less);
                 if !is_older {
                     if self.last_valid_ts.as_deref() != Some(ts.as_str()) {
                         self.last_valid_ts = Some(ts.clone());
-                        self.last_valid_ts_ms = new_ms;
                         self.emitted_at_last_ts.clear();
                     }
                     *self
@@ -551,26 +593,20 @@ impl BoundaryDeduper {
 
 /// Continuously drains child `stderr` into a bounded tail buffer (`MAX_STDERR_TAIL_BYTES`)
 /// so verbose stderr output can never fill the OS pipe buffer and deadlock `stdout`.
-/// Signals `waiting_tx` whenever `- waiting for device -` is observed on stderr.
+/// Signals `waiting_tx` whenever `- waiting for device -` is observed across accumulated stderr.
 async fn drain_stderr_pipe(
     mut stderr: tokio::process::ChildStderr,
     waiting_tx: watch::Sender<bool>,
 ) -> String {
     let mut tail: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut waiting_signalled = false;
 
     loop {
         match stderr.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let slice = &chunk[..n];
-                let text_chunk = String::from_utf8_lossy(slice);
-                if text_chunk
-                    .to_ascii_lowercase()
-                    .contains("waiting for device")
-                {
-                    let _ = waiting_tx.send(true);
-                }
 
                 if slice.len() >= MAX_STDERR_TAIL_BYTES {
                     tail.clear();
@@ -584,6 +620,18 @@ async fn drain_stderr_pipe(
                         tail.drain(..overflow);
                     }
                     tail.extend_from_slice(slice);
+                }
+
+                // Scan across accumulated tail window (`n + 32` bytes) so a message split
+                // across consecutive `read()` calls (e.g. `"- waiting "` + `"for device -"`)
+                // is still detected reliably.
+                if !waiting_signalled {
+                    let scan_start = tail.len().saturating_sub(n.saturating_add(32));
+                    let recent = String::from_utf8_lossy(&tail[scan_start..]);
+                    if recent.to_ascii_lowercase().contains("waiting for device") {
+                        waiting_signalled = true;
+                        let _ = waiting_tx.send(true);
+                    }
                 }
             }
         }
@@ -833,13 +881,21 @@ async fn run_logcat_stream_loop(
             res = child.wait() => res.ok(),
         };
 
-        let stderr_text = if let Some(handle) = stderr_task.take() {
+        let stderr_text = if let Some(mut handle) = stderr_task.take() {
+            if *cancel_rx.borrow() {
+                handle.abort();
+                break;
+            }
             tokio::select! {
                 biased;
-                _ = cancel_rx.changed(), if *cancel_rx.borrow() => {
-                    break;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        handle.abort();
+                        break;
+                    }
+                    handle.await.unwrap_or_default()
                 }
-                res = handle => res.unwrap_or_default(),
+                res = &mut handle => res.unwrap_or_default(),
             }
         } else {
             String::new()
@@ -884,6 +940,11 @@ async fn wait_or_cancel(dur: Duration, cancel_rx: &mut watch::Receiver<bool>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that write and execute temporary fake-`adb` shell scripts so
+    /// concurrent `fork()` + `execve()` calls on Linux never hit `ETXTBSY (os error 26)`.
+    #[cfg(unix)]
+    static FAKE_ADB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn build_logcat_args_validates_timestamp_and_appends_verbose_filter() {
@@ -1006,6 +1067,7 @@ mod tests {
     #[tokio::test]
     async fn real_adb_client_subprocess_and_reconnect_flow() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = FAKE_ADB_TEST_LOCK.lock().await;
 
         let dir = tempfile::tempdir().unwrap();
         let fake_adb = dir.path().join("fake-adb");
@@ -1217,17 +1279,25 @@ exit 1
         let mut parser = LogcatLineParser::new();
         let mut deduper = BoundaryDeduper::new(None);
 
-        let newer = parser.parse_line("01-15 12:35:00.000  100  200 I Tag: newer", 1);
-        let older = parser.parse_line("01-15 12:34:00.000  100  200 I Tag: older buffer", 2);
+        let newer = parser.parse_line("01-15 12:35:00.000500  100  200 I Tag: newer usec", 1);
+        let older_same_ms =
+            parser.parse_line("01-15 12:35:00.000100  100  200 I Tag: older usec", 2);
+        let older_min = parser.parse_line("01-15 12:34:00.000000  100  200 I Tag: older min", 3);
+        let even_newer =
+            parser.parse_line("01-15 12:35:00.000900  100  200 I Tag: even newer usec", 4);
         assert!(!deduper.should_skip_and_record(&newer));
-        assert!(!deduper.should_skip_and_record(&older));
-        assert_eq!(deduper.last_valid_ts(), Some("01-15 12:35:00.000"));
+        assert!(!deduper.should_skip_and_record(&older_same_ms));
+        assert!(!deduper.should_skip_and_record(&older_min));
+        assert_eq!(deduper.last_valid_ts(), Some("01-15 12:35:00.000500"));
+        assert!(!deduper.should_skip_and_record(&even_newer));
+        assert_eq!(deduper.last_valid_ts(), Some("01-15 12:35:00.000900"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn logcat_stream_drains_large_stderr_without_deadlock_and_respects_waiting() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = FAKE_ADB_TEST_LOCK.lock().await;
 
         let dir = tempfile::tempdir().unwrap();
         let fake_adb = dir.path().join("fake-adb-stderr");
@@ -1292,6 +1362,7 @@ exit 0
     #[tokio::test]
     async fn capture_bugreport_collision_safe_and_verifies_output_exists() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = FAKE_ADB_TEST_LOCK.lock().await;
 
         let dir = tempfile::tempdir().unwrap();
         let fake_adb = dir.path().join("fake-adb-br");
@@ -1303,6 +1374,10 @@ fi
 if [ "$3" = "bugreport" ]; then
     if [ "$2" = "MISSING_FILE" ]; then
         echo "wrote nothing"
+        exit 0
+    fi
+    if [ "$2" = "EMPTY_FILE" ]; then
+        : > "$4"
         exit 0
     fi
     echo "zip-bytes" > "$4"
@@ -1328,6 +1403,12 @@ exit 1
         assert!(
             missing.is_err(),
             "bugreport exiting 0 without creating target file must error"
+        );
+
+        let empty = client.capture_bugreport("EMPTY_FILE", &out_dir).await;
+        assert!(
+            empty.is_err(),
+            "bugreport producing 0-byte output file must error"
         );
     }
 }

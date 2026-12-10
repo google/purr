@@ -38,6 +38,7 @@ pub enum UiAction {
         command: String,
         req_id: u64,
     },
+    AbortAdbCommand,
     ClearLogcat,
     CopyLines(Vec<String>),
     OpenInEditor {
@@ -136,7 +137,7 @@ fn handle_device_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction
             state.set_toast(Toast::info("Refreshing devices..."), DEFAULT_TOAST_DURATION);
             vec![UiAction::RefreshDevices]
         }
-        KeyCode::Char('r' | 'R') if ctrl || state.device_picker_filter.is_empty() => {
+        KeyCode::Char('r' | 'R') if ctrl => {
             state.set_toast(Toast::info("Refreshing devices..."), DEFAULT_TOAST_DURATION);
             vec![UiAction::RefreshDevices]
         }
@@ -433,22 +434,10 @@ fn handle_main_key(
 
     // Function keys (F1-F10)
     match key.code {
-        KeyCode::F(1) => {
-            set_stream_mode(state, StreamMode::Error);
-            return Vec::new();
-        }
-        KeyCode::F(2) => {
-            set_stream_mode(state, StreamMode::Warning);
-            return Vec::new();
-        }
-        KeyCode::F(3) => {
-            set_stream_mode(state, StreamMode::Info);
-            return Vec::new();
-        }
-        KeyCode::F(4) => {
-            set_stream_mode(state, StreamMode::Verbose);
-            return Vec::new();
-        }
+        KeyCode::F(1) => return set_stream_mode(state, StreamMode::Error),
+        KeyCode::F(2) => return set_stream_mode(state, StreamMode::Warning),
+        KeyCode::F(3) => return set_stream_mode(state, StreamMode::Info),
+        KeyCode::F(4) => return set_stream_mode(state, StreamMode::Verbose),
         KeyCode::F(5) => {
             state.active_modal = ActiveModal::DevicePicker;
             state.device_picker_filter.clear();
@@ -615,6 +604,13 @@ fn handle_main_key(
     if alt && !ctrl {
         match key.code {
             KeyCode::Char('d' | 'D') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Level filter unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 let updated = toggle_debug_level_preserving_quotes(&state.query);
                 state.set_query(updated, true);
                 return Vec::new();
@@ -733,6 +729,8 @@ fn handle_main_key(
                 state.scroll_lock = !state.scroll_lock;
                 if !state.scroll_lock && !state.filtered.is_empty() {
                     state.selected_index = state.filtered.len() - 1;
+                    state.preview_scroll_offset = None;
+                    state.preview_jump_bottom = false;
                     state.adjust_scroll();
                 }
                 let label = if state.scroll_lock { "ON" } else { "OFF" };
@@ -953,19 +951,20 @@ fn handle_main_key(
         }
     }
 
-    // Shift-modified navigation: preview scrolling & horizontal log scrolling
+    // Shift-modified navigation: preview scrolling (when open) & horizontal log scrolling
     if shift && !ctrl && !alt {
+        let preview_open = state.preview_mode != PreviewMode::Hidden;
         let base_preview = state
             .preview_scroll_offset
             .unwrap_or_else(|| state.last_preview_scroll.get());
         let max_preview = state.last_preview_max_scroll.get();
         match key.code {
-            KeyCode::Up => {
+            KeyCode::Up if preview_open => {
                 state.preview_jump_bottom = false;
                 state.preview_scroll_offset = Some(base_preview.saturating_sub(1));
                 return Vec::new();
             }
-            KeyCode::Down => {
+            KeyCode::Down if preview_open => {
                 state.preview_jump_bottom = false;
                 let next = base_preview.saturating_add(1);
                 state.preview_scroll_offset = Some(if max_preview > 0 {
@@ -975,12 +974,12 @@ fn handle_main_key(
                 });
                 return Vec::new();
             }
-            KeyCode::PageUp => {
+            KeyCode::PageUp if preview_open => {
                 state.preview_jump_bottom = false;
                 state.preview_scroll_offset = Some(base_preview.saturating_sub(10));
                 return Vec::new();
             }
-            KeyCode::PageDown => {
+            KeyCode::PageDown if preview_open => {
                 state.preview_jump_bottom = false;
                 let next = base_preview.saturating_add(10);
                 state.preview_scroll_offset = Some(if max_preview > 0 {
@@ -990,14 +989,22 @@ fn handle_main_key(
                 });
                 return Vec::new();
             }
-            KeyCode::Home => {
+            KeyCode::Home if preview_open => {
                 state.preview_jump_bottom = false;
                 state.preview_scroll_offset = Some(0);
                 return Vec::new();
             }
-            KeyCode::End => {
+            KeyCode::End if preview_open => {
                 state.preview_jump_bottom = true;
                 state.preview_scroll_offset = None;
+                return Vec::new();
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
                 return Vec::new();
             }
             KeyCode::Left => {
@@ -1096,19 +1103,30 @@ fn handle_main_key(
     Vec::new()
 }
 
-fn set_stream_mode(state: &mut AppState, mode: StreamMode) {
-    if state.stream_mode != mode {
-        state.stream_mode = mode;
-        state.prev_stream_mode = mode;
+fn set_stream_mode(state: &mut AppState, mode: StreamMode) -> Vec<UiAction> {
+    let leaving_adb_cmd = state.stream_mode == StreamMode::AdbCommand;
+    let changed = state.stream_mode != mode;
+    state.stream_mode = mode;
+    state.prev_stream_mode = mode;
+    state.scroll_lock = false;
+    state.preview_scroll_offset = None;
+    state.preview_jump_bottom = false;
+    if changed {
         state.selected_ids.clear();
-        state.scroll_lock = false;
         state.filter_dirty = true;
-        state.preview_scroll_offset = None;
-        state.preview_jump_bottom = false;
         state.set_toast(
             Toast::info(format!("Stream: {}", mode.label())),
             std::time::Duration::from_secs(2),
         );
+    } else if !state.filtered.is_empty() {
+        // Re-pressing active F1-F4 still resets scroll lock and jumps to newest (matching v2).
+        state.selected_index = state.filtered.len() - 1;
+        state.adjust_scroll();
+    }
+    if leaving_adb_cmd {
+        vec![UiAction::AbortAdbCommand]
+    } else {
+        Vec::new()
     }
 }
 
