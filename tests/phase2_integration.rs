@@ -286,3 +286,68 @@ fn sort_mode_relevance_and_trim_interaction() {
         "SystemServer"
     );
 }
+
+#[test]
+fn p0_utf8_esc_multibyte_does_not_panic_in_strip_or_ansi_parser() {
+    let inputs = [
+        "before \x1b\u{00e9} after",
+        "\x1b\u{1f63a} cat",
+        "01-15 12:00:00.100  1000  1001 I Tag : \x1b\u{00e9}caf\u{00e9}",
+        "01-15 12:00:00.100  1000  1001 E Tag : \x1b[\u{00e9}m text",
+    ];
+    for raw in inputs {
+        let stripped = purr::adb::strip_ansi(raw);
+        assert!(!stripped.contains('\x1b'));
+        let entry = purr::adb::parse_logcat_line(raw, 1);
+        let spans =
+            purr::ui::ansi::parse_ansi_line(&entry.message, ratatui::style::Style::default());
+        let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!rendered.contains('\x1b'));
+    }
+}
+
+#[test]
+fn p1_uid_format_bugreport_lines_parse_cleanly() {
+    let line = "12-09 18:34:14.271  1000  1234  5678 E WifiService : Connection timeout";
+    let entry = purr::adb::parse_logcat_line(line, 1);
+    assert_eq!(entry.timestamp.as_deref(), Some("12-09 18:34:14.271"));
+    assert_eq!(entry.pid, Some(1234));
+    assert_eq!(entry.tid, Some(5678));
+    assert_eq!(entry.level, LogLevel::Error);
+    assert_eq!(entry.tag, "WifiService");
+    assert_eq!(entry.message, "Connection timeout");
+}
+
+#[test]
+fn p1_ctrl_alt_d_removes_positive_tag_before_negating_and_relevance_places_best_at_bottom() {
+    use purr::engine::toggle_negated_tag_in_query;
+
+    // Removing existing positive tag:Foo leaves empty query (not !tag:Foo)
+    assert_eq!(toggle_negated_tag_in_query("tag:Foo", "Foo"), "");
+    assert_eq!(toggle_negated_tag_in_query("err tag:Foo", "Foo"), "err");
+    // When absent, appends !tag:Foo
+    assert_eq!(toggle_negated_tag_in_query("err", "Foo"), "err !tag:Foo");
+
+    // Relevance sort places highest-scoring match at the bottom (len - 1, matching fzf --tac)
+    let mut store = LogStore::new(100);
+    store.push(purr::adb::parse_logcat_line(
+        "01-15 12:00:00.100  100  100 I OtherTag : mentions FooBar in passing",
+        1,
+    ));
+    store.push(purr::adb::parse_logcat_line(
+        "01-15 12:00:00.200  100  100 I FooBar : exact tag match",
+        2,
+    ));
+    let q = parse_query("FooBar");
+    let opts = FilterOptions {
+        sort_mode: SortMode::Relevance,
+        ..FilterOptions::default()
+    };
+    let res = store.filter(&q, &opts);
+    assert_eq!(res.len(), 2);
+    assert_eq!(
+        store.get_by_id(res.last().unwrap().entry_id).unwrap().tag,
+        "FooBar",
+        "highest-scoring match must be at bottom (len - 1) matching fzf --tac"
+    );
+}

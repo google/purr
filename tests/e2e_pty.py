@@ -182,6 +182,9 @@ if rest and rest[0] == "shell":
     sys.exit(0)
 
 if rest[:2] == ["logcat", "-c"]:
+    os.makedirs(PID_DIR, exist_ok=True)
+    with open(os.path.join(PID_DIR, "logcat_cleared"), "w") as f:
+        f.write(serial)
     sys.exit(0)
 
 if rest and rest[0] == "bugreport":
@@ -281,8 +284,9 @@ def test_multi_device_and_f5_switch(binary: str, tmpdir: str, env: dict) -> None
         )
         assert "DEV-A" in strip_ansi(raw) and "DEV-OFFLINE" in strip_ansi(raw)
 
-        # Move down to DEV-OFFLINE and press Enter -> should warn and NOT close picker
-        os.write(master_fd, b"\x1b[B\r")
+        # Ready devices are sorted first (DEV-A, DEV-B, DEV-OFFLINE):
+        # Move down twice to DEV-OFFLINE and press Enter -> should warn and NOT close picker
+        os.write(master_fd, b"\x1b[B\x1b[B\r")
         raw_warn = read_until(
             master_fd,
             lambda s: "offline" in strip_ansi(s).lower() or "not ready" in strip_ansi(s).lower(),
@@ -292,8 +296,8 @@ def test_multi_device_and_f5_switch(binary: str, tmpdir: str, env: dict) -> None
             f"Expected offline device warning:\n{strip_ansi(raw_warn)[-500:]}"
         )
 
-        # Move up to DEV-A and press Enter -> should connect and stream DEV-A
-        os.write(master_fd, b"\x1b[A\r")
+        # Move up twice to DEV-A and press Enter -> should connect and stream DEV-A
+        os.write(master_fd, b"\x1b[A\x1b[A\r")
         raw_a = read_until(
             master_fd,
             lambda s: "DEV_A_MARKER" in strip_ansi(s),
@@ -301,10 +305,10 @@ def test_multi_device_and_f5_switch(binary: str, tmpdir: str, env: dict) -> None
         )
         assert "DEV_A_MARKER" in strip_ansi(raw_a)
 
-        # Press F5 (\x1b[15~), move down twice to DEV-B, press Enter
+        # Press F5 (\x1b[15~), move down once to DEV-B, press Enter
         os.write(master_fd, b"\x1b[15~")
         read_until(master_fd, lambda s: "DEV-B" in strip_ansi(s), timeout=3.0)
-        os.write(master_fd, b"\x1b[B\x1b[B\r")
+        os.write(master_fd, b"\x1b[B\r")
         raw_b = read_until(
             master_fd,
             lambda s: "ONLY_FROM_DEVICE_B" in strip_ansi(s),
@@ -662,6 +666,69 @@ def test_package_empty_pids_does_not_flood(binary: str, tmpdir: str, env: dict) 
     print("[PASS] --package with empty PIDs filters to 0 matches (no flood)")
 
 
+def test_offline_ctrl_w_does_not_wipe_android_serial_and_sigterm_cleans_up(
+    binary: str, tmpdir: str, env: dict
+) -> None:
+    # 1. Offline -f with ANDROID_SERIAL set: Ctrl-W MUST NOT call `adb logcat -c`!
+    fake_adb = os.path.join(tmpdir, "fake_adb_wipe_guard.py")
+    pid_dir = os.path.join(tmpdir, "pids_wipe_guard")
+    create_fake_adb(fake_adb, pid_dir, mode="standard")
+
+    log_path = os.path.join(tmpdir, "offline_guard.log")
+    with open(log_path, "w") as f:
+        f.write("01-15 10:00:00.100  1111  2222 I GuardTag : Offline guard line\n")
+
+    guard_env = env.copy()
+    guard_env["ANDROID_SERIAL"] = "FAKE-EMU-01"
+    proc, fd = spawn_in_pty([binary, "-A", fake_adb, "-f", log_path], guard_env)
+    try:
+        read_until(fd, lambda s: "Offline guard line" in strip_ansi(s), timeout=4.0)
+        os.write(fd, b"\x17")  # Ctrl-W
+        read_until(fd, lambda s: "Buffer cleared" in strip_ansi(s), timeout=3.0)
+        os.write(fd, b"\x03")
+        assert proc.wait(timeout=4.0) == 0
+    finally:
+        os.close(fd)
+
+    assert not os.path.exists(os.path.join(pid_dir, "logcat_cleared")), (
+        "CRITICAL REGRESSION: offline Ctrl-W wiped live device via ANDROID_SERIAL!"
+    )
+
+    # 2. SIGTERM while streaming live fake-adb must exit cleanly with 0 orphaned adb processes
+    pid_dir_term = os.path.join(tmpdir, "pids_sigterm")
+    fake_adb_term = os.path.join(tmpdir, "fake_adb_sigterm.py")
+    create_fake_adb(fake_adb_term, pid_dir_term, mode="standard")
+    proc2, fd2 = spawn_in_pty([binary, "-A", fake_adb_term, "-s", "FAKE-EMU-01"], env)
+    try:
+        read_until(fd2, lambda s: "DEV_A_MARKER" in strip_ansi(s), timeout=5.0)
+        os.kill(proc2.pid, signal.SIGTERM)
+        drain_pty(fd2, 0.5)
+        rc = proc2.wait(timeout=4.0)
+        assert rc == 0, f"Expected clean exit 0 on SIGTERM, got {rc}"
+    finally:
+        os.close(fd2)
+    assert_no_orphans(pid_dir_term)
+
+    # 3. Live streaming stdin (pipe stays open; lines arrive incrementally before EOF)
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"01-15 11:00:00.100  3333  4444 I StreamStdin : STREAM_CHUNK_ONE\n")
+    proc3, fd3 = spawn_in_pty([binary], env, stdin_fd=r_fd)
+    os.close(r_fd)
+    try:
+        raw1 = read_until(fd3, lambda s: "STREAM_CHUNK_ONE" in strip_ansi(s), timeout=4.0)
+        assert "STREAM_CHUNK_ONE" in strip_ansi(raw1), "Live stdin did not render before EOF!"
+        os.write(w_fd, b"01-15 11:00:00.200  3333  4444 I StreamStdin : STREAM_CHUNK_TWO\n")
+        raw2 = read_until(fd3, lambda s: "STREAM_CHUNK_TWO" in strip_ansi(s), timeout=4.0)
+        assert "STREAM_CHUNK_TWO" in strip_ansi(raw2), "Incremental live stdin chunk not rendered!"
+        os.write(fd3, b"\x03")
+        assert proc3.wait(timeout=4.0) == 0
+    finally:
+        os.close(w_fd)
+        os.close(fd3)
+
+    print("[PASS] Offline Ctrl-W ANDROID_SERIAL guard, SIGTERM 0-orphan cleanup, and live streaming stdin PTY E2E")
+
+
 def main() -> int:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(repo_root, "target", "release", "purr")
@@ -685,6 +752,9 @@ def main() -> int:
         test_reconnect_boundary_dedup_pty(binary, tmpdir, env)
         test_offline_gz_bugreport_zip_and_stdin(binary, tmpdir, env)
         test_package_empty_pids_does_not_flood(binary, tmpdir, env)
+        test_offline_ctrl_w_does_not_wipe_android_serial_and_sigterm_cleans_up(
+            binary, tmpdir, env
+        )
 
     print("ALL EXHAUSTIVE PHASE 2 HEADLESS PTY E2E TESTS PASSED!")
     return 0
