@@ -517,12 +517,11 @@ fn compute_wrapped_window(
             .get_by_index(m.store_index)
             .or_else(|| store.get_by_id(m.entry_id))
             .map(|e| {
-                let body = if e.timestamp.is_some() || !e.tag.is_empty() {
+                if e.timestamp.is_some() || !e.tag.is_empty() {
                     e.message.width() + prefix_cols
                 } else {
                     e.raw.width() + 2
-                };
-                body
+                }
             })
             .unwrap_or(1);
         text_w.max(1).div_ceil(width).max(1)

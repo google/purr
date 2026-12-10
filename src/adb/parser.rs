@@ -270,11 +270,11 @@ fn parse_threadtime_clean(line: &str) -> Option<ParsedThreadtime> {
 /// Splits off the next whitespace-delimited token, returning `(token, remainder_after_token)`
 /// where `remainder_after_token` still begins with the delimiter whitespace (if any).
 fn split_next_token(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_start_matches(|c: char| c == ' ' || c == '\t');
+    let trimmed = s.trim_start_matches([' ', '\t']);
     if trimmed.is_empty() {
         return None;
     }
-    match trimmed.find(|c: char| c == ' ' || c == '\t') {
+    match trimmed.find([' ', '\t']) {
         Some(idx) => Some((&trimmed[..idx], &trimmed[idx..])),
         None => Some((trimmed, "")),
     }

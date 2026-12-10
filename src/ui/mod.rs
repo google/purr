@@ -809,7 +809,7 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
                 // Animate braille spinner while waiting for initial logs or ADB command output
                 if state.active_store().is_empty() || state.adb_cmd_running {
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
-                    if state.spinner_tick % 3 == 0 {
+                    if state.spinner_tick.is_multiple_of(3) {
                         needs_redraw = true;
                     }
                 }

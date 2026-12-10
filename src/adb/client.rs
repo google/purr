@@ -213,16 +213,17 @@ impl AdbClient for RealAdbClient {
             );
 
             // If every getprop call failed, surface the first error rather than returning empty info.
-            if model_res.is_err()
-                && sdk_res.is_err()
-                && fp_res.is_err()
-                && vendor_name_res.is_err()
-                && vendor_dev_res.is_err()
-            {
-                return Err(model_res.unwrap_err());
-            }
-
-            let model = model_res.ok().flatten();
+            let model = match model_res {
+                Err(err)
+                    if sdk_res.is_err()
+                        && fp_res.is_err()
+                        && vendor_name_res.is_err()
+                        && vendor_dev_res.is_err() =>
+                {
+                    return Err(err);
+                }
+                res => res.ok().flatten(),
+            };
             let sdk = sdk_res.ok().flatten();
             let fingerprint = fp_res.ok().flatten();
             let product = vendor_name_res
@@ -1344,10 +1345,10 @@ exit 0
                     assert_eq!(s, "SER999");
                     saw_connected = true;
                 }
-                LogcatStreamEvent::Batch(entries) => {
-                    if entries.iter().any(|e| e.tag == "AfterStderr") {
-                        saw_line = true;
-                    }
+                LogcatStreamEvent::Batch(entries)
+                    if entries.iter().any(|e| e.tag == "AfterStderr") =>
+                {
+                    saw_line = true;
                 }
                 _ => {}
             }

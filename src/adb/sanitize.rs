@@ -55,9 +55,9 @@ pub fn sanitize_filename_component(input: &str) -> String {
         sanitized.push(mapped);
     }
 
-    let trimmed = sanitized.trim_matches(|c| c == '.' || c == '-');
+    let trimmed = sanitized.trim_matches(['.', '-']);
     let capped = if trimmed.len() > MAX_FILENAME_COMPONENT_LEN {
-        trimmed[..MAX_FILENAME_COMPONENT_LEN].trim_end_matches(|c| c == '.' || c == '-')
+        trimmed[..MAX_FILENAME_COMPONENT_LEN].trim_end_matches(['.', '-'])
     } else {
         trimmed
     };

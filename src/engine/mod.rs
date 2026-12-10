@@ -396,8 +396,8 @@ impl LogStore {
         let has_clauses = !query.clauses.is_empty();
         let relevance_sort = options.sort_mode == SortMode::Relevance && has_clauses;
 
-        for store_index in start_idx..self.entries.len() {
-            let entry = &self.entries[store_index];
+        for (offset, entry) in self.entries.range(start_idx..).enumerate() {
+            let store_index = start_idx + offset;
 
             // 1. Stream-mode level filter.
             if !entry.level.matches_stream(options.stream_mode) {
@@ -526,8 +526,8 @@ impl LogStore {
                 .saturating_add(1)
                 .min(self.entries.len());
             let mut out = Vec::with_capacity(end - start);
-            for i in start..end {
-                out.push(&self.entries[i]);
+            for entry in self.entries.range(start..end) {
+                out.push(entry);
             }
             return out;
         }
@@ -549,11 +549,10 @@ impl LogStore {
         out.push(&self.entries[center_idx]);
 
         let mut after_count = 0;
-        for j in (center_idx + 1)..self.entries.len() {
+        for entry in self.entries.range((center_idx + 1)..) {
             if after_count >= radius {
                 break;
             }
-            let entry = &self.entries[j];
             if entry.level.matches_stream(mode) {
                 out.push(entry);
                 after_count += 1;

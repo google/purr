@@ -4,7 +4,6 @@ version = "3.0.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Fast, single-binary terminal UI for viewing and searching Android logcat"
-homepage = "https://github.com/google/purr"
 repository = "https://github.com/google/purr"
 readme = "README.md"
 keywords = ["android", "adb", "logcat", "tui", "terminal"]
