@@ -16,7 +16,7 @@ Complete rewrite of `purr` from Zsh + `fzf` + Perl into a single, cross-platform
 - **Removed legacy debug flags**: `-D` (custom temp dir) and `-X` (skip `fzf`) have been removed; use `-A` / `--adb-path` for custom/mock `adb` binaries.
 - **`-v` version output format**: Prints `purr 3.0.0` (previously bare `2.0.5`).
 - **`Home` / `End` navigation**: Unmodified `Home` / `End` now jump to the top/bottom of the log list; preview pane top/bottom and page scrolling use `Shift-Home` / `Shift-End` and `Shift-PageUp` / `Shift-PageDown`.
-- **Bugreport filename format**: Saved under `$TMPDIR` as `bugreport-<model>-<serial>-<sdk>-<timestamp>.zip` with sanitized filename components.
+- **Bugreport filename format**: Saved under `$TMPDIR` as `bugreport_<model>_<serial>_<YYYYMMDD_HHMMSS>.zip` with sanitized filename components.
 
 ### Added
 

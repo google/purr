@@ -32,39 +32,57 @@ class Purr < Formula
       01-01 12:00:00.000  1000  1001 I TestTag : Hello from Homebrew test
     EOS
 
+    require "io/console"
     require "pty"
     require "timeout"
-    Timeout.timeout(5) do
-      PTY.spawn(bin/"purr", "-f", sample.to_s) do |r, w, pid|
-        # Wait briefly for initial TUI output, then send Esc and drain until clean exit.
-        output = +""
-        deadline = Time.now + 2.0
-        while Time.now < deadline
-          if IO.select([r], nil, nil, 0.05)
+
+    child_pid = nil
+    begin
+      Timeout.timeout(5) do
+        PTY.spawn("#{bin}/purr", "-f", sample.to_s) do |r, w, pid|
+          child_pid = pid
+          w.winsize = [24, 80]
+
+          # Wait briefly for initial TUI output, then send Esc and drain until clean exit.
+          output = +""
+          deadline = Time.now + 2.0
+          while Time.now < deadline
+            if IO.select([r], nil, nil, 0.05)
+              begin
+                output << r.read_nonblock(4096)
+                break if output.include?("TestTag") || output.bytesize >= 64
+              rescue IO::WaitReadable, Errno::EIO, EOFError
+                break
+              end
+            end
+          end
+
+          w.write("\e")
+          loop do
+            break unless IO.select([r], nil, nil, 0.1)
+
             begin
-              output << r.read_nonblock(4096)
-              break if output.include?("TestTag") || output.bytesize >= 64
-            rescue IO::WaitReadable, Errno::EIO, EOFError
+              r.read_nonblock(4096)
+            rescue IO::WaitReadable
+              next
+            rescue Errno::EIO, EOFError
               break
             end
           end
+
+          _, status = Process.wait2(pid)
+          child_pid = nil
+          assert_equal 0, status.exitstatus
         end
-
-        w.write("\e")
-        loop do
-          break unless IO.select([r], nil, nil, 0.1)
-
-          begin
-            r.read_nonblock(4096)
-          rescue IO::WaitReadable
-            next
-          rescue Errno::EIO, EOFError
-            break
-          end
+      end
+    ensure
+      if child_pid
+        begin
+          Process.kill("TERM", child_pid)
+          Process.wait(child_pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
         end
-
-        _, status = Process.wait2(pid)
-        assert_equal 0, status.exitstatus
       end
     end
   end

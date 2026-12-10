@@ -35,8 +35,10 @@ sudo apt install ./purr_*.deb
    rustup target add aarch64-unknown-linux-gnu
    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
      cargo build --release --locked --target aarch64-unknown-linux-gnu
-   cargo deb --no-build --target aarch64-unknown-linux-gnu
+   cargo deb --no-build --no-strip --target aarch64-unknown-linux-gnu
    ```
+
+   > Note: On an `x86_64` host without `arm64` multiarch `apt` repos, `dpkg-shlibdeps` cannot resolve `depends = "$auto"` for `aarch64`. Either build on a native `arm64` host or temporarily replace `depends = "$auto"` with `depends = "libc6"` in `[package.metadata.deb]` (as `.github/workflows/release.yml` does automatically).
 
 ## Package metadata
 

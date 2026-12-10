@@ -120,7 +120,7 @@ adb logcat | purr
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
 | `-q, --query <QUERY>` | — | `""` | Initial search query string upon launch |
-| `-i, --no-instructions` | — | `false` | Disable the instruction preview panel on launch |
+| `-i, --no-instructions` | — | `false` | Kept for v2 compatibility (no-op; full-width logs are shown by default) |
 | `-a, --adb-args <ADB_ARGS>` | — | — | Extra arguments passed to `adb logcat` (space-delimited or repeatable) |
 | `-A, --adb-path <ADB_PATH>` | `PURR_ADB_PATH` | `adb` | Path to the `adb` binary (useful for custom SDKs or mock `adb` in tests) |
 | `-s, --serial <SERIAL>` | `ANDROID_SERIAL` | — | Target Android device serial |
@@ -159,7 +159,7 @@ stream = "info"
 [[presets]]
 name = "crashes"
 description = "Override built-in crashes preset"
-query = "/FATAL EXCEPTION|AndroidRuntime/i"
+query = '/FATAL\s+EXCEPTION|AndroidRuntime/i'
 stream = "error"
 ```
 
@@ -185,7 +185,8 @@ Multiple space-separated terms are combined with logical **AND**, and matching s
 
 | Key | Action |
 | --- | --- |
-| `Esc` / `Ctrl-C` | Close active modal, or exit `purr` cleanly |
+| `Esc` | Close active modal, or exit `purr` cleanly |
+| `Ctrl-C` | Always exit `purr` cleanly |
 | `F1` / `F2` / `F3` / `F4` | Switch stream level: Error / Warning / Info / Verbose |
 | `Alt-D` | Toggle `level:debug` filter in the query |
 | `F5` | Open device serial picker (`Enter` selects device) |
