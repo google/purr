@@ -351,3 +351,161 @@ fn p1_ctrl_alt_d_removes_positive_tag_before_negating_and_relevance_places_best_
         "highest-scoring match must be at bottom (len - 1) matching fzf --tac"
     );
 }
+
+#[test]
+fn round2_esc_multibyte_utf8_safe_across_model_and_display_remap() {
+    use purr::model::{strip_ansi_and_controls, strip_ansi_single_line, LogEntry};
+    use purr::ui::ansi::remap_match_spans_for_display;
+
+    let hostile = "hello \x1b\u{00e9} \x1bPtmux;\x1b\\ \t\x1b[31mcaf\u{00e9}\x1b[0m";
+    let clean = strip_ansi_and_controls(hostile);
+    assert!(!clean.contains('\x1b'));
+    let single = strip_ansi_single_line(hostile);
+    assert!(!single.contains('\t'));
+    assert!(!single.contains('\n'));
+
+    // Continuation line inherits parent & strips ANSI without panicking on ESC+UTF-8
+    let parent = purr::adb::parse_logcat_line("01-15 12:00:00.100  100  100 E Tag : header", 1);
+    let cont = LogEntry::continuation_from(2, &parent, hostile.to_owned());
+    assert!(!cont.message.contains('\x1b'));
+
+    // Display span remapping on multi-byte ESC + tab input must not panic
+    let remapped = remap_match_spans_for_display(hostile, &[(0, 5), (6, 12)]);
+    assert!(!remapped.is_empty());
+}
+
+#[test]
+fn round2_all_builtin_presets_parse_cleanly_and_match_realistic_android_logs() {
+    let presets = purr::config::default_presets();
+    assert_eq!(presets.len(), 5);
+
+    let samples = [
+        (
+            "crashes",
+            "01-15 12:00:00.100  100  100 E AndroidRuntime : FATAL EXCEPTION: main",
+        ),
+        (
+            "anr",
+            "01-15 12:00:00.200  100  100 E ActivityManager : ANR in com.example.app",
+        ),
+        (
+            "gc",
+            "01-15 12:00:00.300  100  100 I art : Background concurrent copying GC freed 12MB",
+        ),
+        (
+            "oom",
+            "01-15 12:00:00.400  100  100 E AndroidRuntime : java.lang.OutOfMemoryError: Failed",
+        ),
+        (
+            "strictmode",
+            "01-15 12:00:00.500  100  100 W StrictMode : StrictMode policy violation",
+        ),
+    ];
+
+    for (name, line) in samples {
+        let preset = presets
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("missing built-in preset {name}"));
+        let parsed = parse_query(&preset.query);
+        assert!(
+            parsed.error.is_none(),
+            "preset {name} query {:?} failed to parse: {:?}",
+            preset.query,
+            parsed.error
+        );
+        let mut store = LogStore::new(10);
+        store.push(purr::adb::parse_logcat_line(line, 1));
+        let opts = FilterOptions {
+            stream_mode: preset
+                .stream
+                .as_deref()
+                .and_then(StreamMode::from_config_str)
+                .unwrap_or(StreamMode::Verbose),
+            ..FilterOptions::default()
+        };
+        let matches = store.filter(&parsed, &opts);
+        assert_eq!(
+            matches.len(),
+            1,
+            "preset {name} ({:?}) should match realistic sample line",
+            preset.query
+        );
+    }
+}
+
+#[test]
+fn round2_cnf_or_precedence_and_unix_path_safety() {
+    let mut store = LogStore::new(20);
+    store.push(purr::adb::parse_logcat_line(
+        "01-15 12:00:00.100  100  100 E App : crash in worker",
+        1,
+    ));
+    store.push(purr::adb::parse_logcat_line(
+        "01-15 12:00:00.200  100  100 E App : anr in spam module",
+        2,
+    ));
+    store.push(purr::adb::parse_logcat_line(
+        "01-15 12:00:00.300  100  100 I Fs : opened /data/sms database",
+        3,
+    ));
+
+    // CNF OR: `crash | anr !spam` == `(crash OR anr) AND !spam` -> matches ONLY line 1
+    let q = parse_query("crash | anr !spam");
+    assert!(q.error.is_none());
+    let res = store.filter(&q, &FilterOptions::default());
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].entry_id, 1);
+
+    // `/data/sms` must be treated as literal Exact substring, not regex `/data/` + invalid flags `sms`
+    let path_q = parse_query("/data/sms");
+    assert!(path_q.error.is_none());
+    let path_res = store.filter(&path_q, &FilterOptions::default());
+    assert_eq!(path_res.len(), 1);
+    assert_eq!(path_res[0].entry_id, 3);
+}
+
+#[test]
+fn round2_empty_adb_path_falls_back_to_adb_and_device_picker_sorts_ready_first() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use purr::adb::parse_devices_output;
+    use purr::model::DeviceState;
+    use purr::ui::input::handle_key_event;
+    use purr::ui::state::ActiveModal;
+
+    // Empty --adb-path / PURR_ADB_PATH="" falls back to "adb"
+    let cli = CliArgs::parse_from(["purr", "--adb-path", ""]);
+    assert_eq!(cli.adb_path_buf(), std::path::PathBuf::from("adb"));
+
+    // parse_devices_output sorts ready devices first, then alphabetically
+    let devs = parse_devices_output(
+        "List of devices attached\n\
+         Z-OFFLINE\toffline\n\
+         R58-READY\tdevice model:Pixel_9\n\
+         A-READY\tdevice model:Pixel_8\n",
+    );
+    assert_eq!(devs[0].serial, "A-READY");
+    assert_eq!(devs[0].state, DeviceState::Device);
+    assert_eq!(devs[1].serial, "R58-READY");
+    assert_eq!(devs[2].serial, "Z-OFFLINE");
+
+    // Typing "R58" in DevicePicker filters devices instead of triggering RefreshDevices on 'R'
+    let config = AppConfig::from_env_and_cli(&cli);
+    let mut state = AppState::new(&cli, &config);
+    state.devices = devs;
+    state.active_modal = ActiveModal::DevicePicker;
+
+    for ch in ['R', '5', '8'] {
+        let actions = handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+        assert!(
+            actions.is_empty(),
+            "typing {ch} in DevicePicker should filter, not refresh"
+        );
+    }
+    let filtered = state.filtered_devices();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].serial, "R58-READY");
+}
