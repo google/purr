@@ -66,7 +66,67 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// Returns `true` when `NO_COLOR` is set to a non-empty value (per https://no-color.org).
+    pub fn is_no_color_enabled() -> bool {
+        std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+    }
+
+    /// Monochrome palette using exclusively `Color::Reset` (zero ANSI color codes),
+    /// relying on `BOLD`, `REVERSED`, and `DIM` modifiers for visual hierarchy.
+    pub fn no_color() -> Self {
+        Self {
+            surface_bg: Color::Reset,
+            panel_bg: Color::Reset,
+            header_bg: Color::Reset,
+            header_fg: Color::Reset,
+            border: Color::Reset,
+            border_focus: Color::Reset,
+            title: Color::Reset,
+            accent: Color::Reset,
+            cursor_bg: Color::Reset,
+            tab_active_bg: Color::Reset,
+            tab_active_fg: Color::Reset,
+            pill_bg: Color::Reset,
+            text_primary: Color::Reset,
+            text_secondary: Color::Reset,
+            text_muted: Color::Reset,
+            level_error_fg: Color::Reset,
+            level_error_bg: Color::Reset,
+            level_warn_fg: Color::Reset,
+            level_warn_bg: Color::Reset,
+            level_error: Color::Reset,
+            level_warn: Color::Reset,
+            level_info: Color::Reset,
+            level_debug: Color::Reset,
+            level_verbose: Color::Reset,
+            msg_error: Color::Reset,
+            msg_warn: Color::Reset,
+            msg_default: Color::Reset,
+            msg_verbose: Color::Reset,
+            tag_fg: Color::Reset,
+            tag_colors: [Color::Reset; 10],
+            match_bg: Color::Reset,
+            match_fg: Color::Reset,
+            bookmark_fg: Color::Reset,
+            multiselect_fg: Color::Reset,
+            repeat_badge_fg: Color::Reset,
+            delta_fg: Color::Reset,
+            toast_info: Color::Reset,
+            toast_success: Color::Reset,
+            toast_warn: Color::Reset,
+            toast_error: Color::Reset,
+        }
+    }
+
+    /// Returns `true` if this palette is the monochrome `NO_COLOR` palette.
+    pub fn is_monochrome(&self) -> bool {
+        self.accent == Color::Reset && self.level_error == Color::Reset
+    }
+
     pub fn for_theme(theme: ThemeName) -> Self {
+        if Self::is_no_color_enabled() {
+            return Self::no_color();
+        }
         match theme {
             // Catppuccin Mocha / Tokyo Night-inspired calm dark theme
             ThemeName::Dark => Self {
@@ -301,6 +361,19 @@ impl ThemePalette {
 
     /// Crisp pill style for `E`/`F`/`W`, and clean colored badge for `I`/`D`/`V`.
     pub fn level_badge_style(&self, level: LogLevel, is_cursor: bool) -> Style {
+        if self.is_monochrome() {
+            return match level {
+                LogLevel::Error | LogLevel::Fatal => {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                }
+                LogLevel::Warning => Style::default().add_modifier(Modifier::REVERSED),
+                LogLevel::Info => Style::default().add_modifier(Modifier::BOLD),
+                LogLevel::Debug => Style::default(),
+                LogLevel::Verbose | LogLevel::Unknown => {
+                    Style::default().add_modifier(Modifier::DIM)
+                }
+            };
+        }
         let base = if is_cursor {
             Style::default().bg(self.cursor_bg)
         } else {
@@ -326,6 +399,13 @@ impl ThemePalette {
     }
 
     pub fn message_base_style(&self, level: LogLevel, is_cursor: bool) -> Style {
+        if self.is_monochrome() {
+            return match level {
+                LogLevel::Error | LogLevel::Fatal => Style::default().add_modifier(Modifier::BOLD),
+                LogLevel::Verbose if !is_cursor => Style::default().add_modifier(Modifier::DIM),
+                _ => Style::default(),
+            };
+        }
         let base = if is_cursor {
             Style::default().bg(self.cursor_bg)
         } else {
@@ -344,9 +424,80 @@ impl ThemePalette {
     }
 
     pub fn match_highlight_style(&self) -> Style {
+        if self.is_monochrome() {
+            return Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        }
         Style::default()
             .bg(self.match_bg)
             .fg(self.match_fg)
             .add_modifier(Modifier::BOLD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_color_palette_uses_only_color_reset_and_monochrome_modifiers() {
+        let p = ThemePalette::no_color();
+        assert!(p.is_monochrome());
+        let fields = [
+            p.surface_bg,
+            p.panel_bg,
+            p.header_bg,
+            p.header_fg,
+            p.border,
+            p.border_focus,
+            p.title,
+            p.accent,
+            p.cursor_bg,
+            p.tab_active_bg,
+            p.tab_active_fg,
+            p.pill_bg,
+            p.text_primary,
+            p.text_secondary,
+            p.text_muted,
+            p.level_error_fg,
+            p.level_error_bg,
+            p.level_warn_fg,
+            p.level_warn_bg,
+            p.level_error,
+            p.level_warn,
+            p.level_info,
+            p.level_debug,
+            p.level_verbose,
+            p.msg_error,
+            p.msg_warn,
+            p.msg_default,
+            p.msg_verbose,
+            p.tag_fg,
+            p.match_bg,
+            p.match_fg,
+            p.bookmark_fg,
+            p.multiselect_fg,
+            p.repeat_badge_fg,
+            p.delta_fg,
+            p.toast_info,
+            p.toast_success,
+            p.toast_warn,
+            p.toast_error,
+        ];
+        assert!(fields.iter().all(|c| *c == Color::Reset));
+        assert!(p.tag_colors.iter().all(|c| *c == Color::Reset));
+        assert_eq!(p.tag_color("ActivityManager"), Color::Reset);
+
+        let err = p.level_badge_style(LogLevel::Error, false);
+        assert!(err.add_modifier.contains(Modifier::BOLD));
+        assert!(err.add_modifier.contains(Modifier::REVERSED));
+        assert_eq!(err.fg, None);
+        assert_eq!(err.bg, None);
+
+        let verb = p.level_badge_style(LogLevel::Verbose, false);
+        assert!(verb.add_modifier.contains(Modifier::DIM));
+
+        let hl = p.match_highlight_style();
+        assert!(hl.add_modifier.contains(Modifier::REVERSED));
+        assert!(hl.add_modifier.contains(Modifier::BOLD));
     }
 }

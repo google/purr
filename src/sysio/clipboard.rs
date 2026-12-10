@@ -17,6 +17,7 @@
 //! All external clipboard commands receive text strictly over `stdin` (`Stdio::piped()`) and are
 //! invoked directly via `std::process::Command` with zero shell interpretation.
 
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::process::{Command, Stdio};

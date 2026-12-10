@@ -11,6 +11,8 @@ While Android Studio's logcat viewer works well for single-app development, it b
 
 `purr` brings an interactive, keyboard-driven logcat experience directly to your terminal — capable of searching hundreds of thousands of lines in milliseconds while staying lightweight and self-contained.
 
+> *Note: The demo videos below were recorded on `purr` v2; v3 introduces a redesigned native Rust TUI with full-width aligned columns, bottom-split context preview, and live stats while preserving the same workflows.*
+
 Purr can be used for simple app debugging, providing a faster interface than standard Logcat:
 
 https://github.com/google/purr/assets/126256142/527bb85d-bf50-4ea8-b74f-7751098a3162
@@ -256,6 +258,7 @@ Multiple space-separated terms are combined with logical **AND**, and matching s
 | `EDITOR_PURR`, `EDITOR`, `VISUAL` | Editor command for `Ctrl-V`, checked in that order (default: `vim`). Parsed directly without shell `eval`. |
 | `COPY_PROGRAM` | Custom clipboard command (or `osc52` to force OSC-52). Parsed directly without shell `eval`. |
 | `PURR_CLIPBOARD` | Set to `osc52` to always emit OSC-52 escape sequences directly to the terminal |
+| `NO_COLOR` | When set and non-empty, disables all ANSI colors per [no-color.org](https://no-color.org) |
 
 ## Development
 

@@ -19,17 +19,21 @@
 //! `getprop` path traversal, 0600 history file permissions, `EDITOR` no-eval,
 //! package name validation, and ANSI terminal escape sanitization.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use purr::adb::sanitize_filename_component;
 use purr::adb::{
-    parse_logcat_line, sanitize_filename_component, validate_logcat_timestamp,
-    validate_package_name, AdbClient, LogcatStreamConfig, RealAdbClient,
+    parse_logcat_line, validate_logcat_timestamp, validate_package_name, AdbClient,
+    LogcatStreamConfig, RealAdbClient,
 };
+#[cfg(unix)]
 use purr::config::{ClipboardMode, EditorSpec};
 use purr::engine::{parse_query, FilterOptions, LogStore};
-use purr::sysio::{
-    copy_to_clipboard, format_osc52, format_osc52_checked, open_in_editor, QueryHistory,
-};
+#[cfg(unix)]
+use purr::sysio::{copy_to_clipboard, open_in_editor, QueryHistory};
+use purr::sysio::{format_osc52, format_osc52_checked};
 use purr::ui::ansi::parse_ansi_line;
 
 #[cfg(unix)]

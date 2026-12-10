@@ -25,6 +25,7 @@ use std::io::Write;
 use clap::Parser;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+#[cfg(unix)]
 use purr::adb::{AdbClient, LogcatStreamConfig, LogcatStreamEvent, RealAdbClient};
 use purr::cli::CliArgs;
 use purr::config::AppConfig;

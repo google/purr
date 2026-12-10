@@ -4,8 +4,11 @@ version = "3.0.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Fast, single-binary terminal UI for viewing and searching Android logcat"
+homepage = "https://github.com/google/purr"
 repository = "https://github.com/google/purr"
 readme = "README.md"
+keywords = ["android", "adb", "logcat", "tui", "terminal"]
+categories = ["command-line-utilities", "development-tools::debugging"]
 
 [dependencies]
 anyhow = "1"
@@ -34,7 +37,7 @@ codegen-units = 1
 strip = true
 
 [package.metadata.deb]
-maintainer = "Google LLC <purr-maintainers@google.com>"
+maintainer = "Google LLC <opensource@google.com>"
 copyright = "2022-2026 Google LLC"
 license-file = ["LICENSE", "0"]
 extended-description = """\
