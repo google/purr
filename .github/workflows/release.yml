@@ -105,11 +105,34 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate Homebrew formula (purr.rb) from source tarball
+        id: homebrew
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          TARBALL_URL="https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL "$TARBALL_URL" -o source.tar.gz
+          SRC_SHA256="$(sha256sum source.tar.gz | awk '{print $1}')"
+          rm -f source.tar.gz
+
+          sed \
+            -e "s|url \".*\"|url \"${TARBALL_URL}\"|" \
+            -e "s|sha256 \".*\"|sha256 \"${SRC_SHA256}\"|" \
+            packaging/homebrew/purr.rb > artifacts/purr.rb
+
+          ruby -c artifacts/purr.rb
+          echo "tarball_url=${TARBALL_URL}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SRC_SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Generate SHA256 checksums
         working-directory: artifacts
@@ -121,4 +144,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### Homebrew
+
+            A ready-to-submit `purr.rb` formula is attached to this release. To bump `homebrew-core`:
+
+            ```bash
+            brew bump-formula-pr \
+              --url="${{ steps.homebrew.outputs.tarball_url }}" \
+              --sha256="${{ steps.homebrew.outputs.sha256 }}" \
+              purr
+            ```
           files: artifacts/*

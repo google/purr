@@ -23,6 +23,25 @@ class Purr < Formula
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/purr --version")
+    assert_match "purr #{version}", shell_output("#{bin}/purr -v")
+    assert_match "os/arch:", shell_output("#{bin}/purr -V")
+
+    sample = testpath/"sample.log"
+    sample.write <<~EOS
+      01-01 12:00:00.000  1000  1001 I TestTag : Hello from Homebrew test
+    EOS
+
+    require "pty"
+    PTY.spawn(bin/"purr", "-f", sample.to_s) do |r, w, pid|
+      sleep 0.3
+      w.write("\e")
+      begin
+        r.read_nonblock(4096)
+      rescue IO::WaitReadable, Errno::EIO, EOFError
+        nil
+      end
+      _, status = Process.wait2(pid)
+      assert_equal 0, status.exitstatus
+    end
   end
 end

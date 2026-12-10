@@ -39,6 +39,8 @@ https://github.com/google/purr/assets/126256142/fb41ec9d-f5a7-43be-98be-9d04ed7b
 - **Built-in clipboard & OSC-52**: Auto-detects `pbcopy`, `wl-copy`, `xclip`, and `xsel`, with built-in OSC-52 fallback (including `tmux`/`screen` DCS wrapping).
 - **App package filtering & log export**: Scope live logs with `--package com.example.app`, and export filtered views as plain text (`Ctrl-E`) or JSONL (`Ctrl-Alt-E`).
 
+> **Upgrading from v2:** `purr` v3 is a standalone Rust binary — `zsh`, `fzf`, `perl`, and the `osc52_copy` helper are no longer required. Note that `-f` now means `--file <FILE>` (open an offline `.log`, `.txt`, `.gz`, or Android `bugreport-*.zip`) instead of passing custom `fzf` flags. See [`CHANGELOG.md`](CHANGELOG.md) for the full list of changes.
+
 ## Installation
 
 ### Homebrew (macOS & Linux)
