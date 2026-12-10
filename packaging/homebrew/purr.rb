@@ -15,10 +15,11 @@ class Purr < Formula
   def caveats
     <<~EOS
       `purr` has no runtime dependencies for offline log files (`purr -f logcat.txt`)
-      or piped input (`adb logcat | purr`).
+      or piped input (`adb logcat -d | purr` or live `adb logcat | purr`).
 
       For live Android device streaming, ensure `adb` is installed on your PATH:
-        brew install --cask android-platform-tools
+        macOS: brew install --cask android-platform-tools
+        Linux: sudo apt install adb (or your distribution's package manager)
     EOS
   end
 
@@ -32,16 +33,39 @@ class Purr < Formula
     EOS
 
     require "pty"
-    PTY.spawn(bin/"purr", "-f", sample.to_s) do |r, w, pid|
-      sleep 0.3
-      w.write("\e")
-      begin
-        r.read_nonblock(4096)
-      rescue IO::WaitReadable, Errno::EIO, EOFError
-        nil
+    require "timeout"
+    Timeout.timeout(5) do
+      PTY.spawn(bin/"purr", "-f", sample.to_s) do |r, w, pid|
+        # Wait briefly for initial TUI output, then send Esc and drain until clean exit.
+        output = +""
+        deadline = Time.now + 2.0
+        while Time.now < deadline
+          if IO.select([r], nil, nil, 0.05)
+            begin
+              output << r.read_nonblock(4096)
+              break if output.include?("TestTag") || output.bytesize >= 64
+            rescue IO::WaitReadable, Errno::EIO, EOFError
+              break
+            end
+          end
+        end
+
+        w.write("\e")
+        loop do
+          break unless IO.select([r], nil, nil, 0.1)
+
+          begin
+            r.read_nonblock(4096)
+          rescue IO::WaitReadable
+            next
+          rescue Errno::EIO, EOFError
+            break
+          end
+        end
+
+        _, status = Process.wait2(pid)
+        assert_equal 0, status.exitstatus
       end
-      _, status = Process.wait2(pid)
-      assert_equal 0, status.exitstatus
     end
   end
 end

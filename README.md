@@ -29,15 +29,15 @@ https://github.com/google/purr/assets/126256142/fb41ec9d-f5a7-43be-98be-9d04ed7b
 
 `purr` v3.0 is a complete rewrite in Rust:
 
-- **Single static binary, zero runtime dependencies beyond `adb`**: No more `zsh`, `fzf`, `perl`, or external `osc52` helper scripts.
+- **Single native binary, zero runtime dependencies beyond `adb`**: No more `zsh`, `fzf`, `perl`, or external `osc52` helper scripts.
 - **Cross-platform**: Runs natively on Linux, macOS, and Windows.
-- **Fast substring, SIMD fuzzy & structured search with match highlighting**: Case-insensitive exact substring matching by default (like `purr` v2's `--exact`), opt-in SIMD fuzzy search (`~term` via `nucleo-matcher`), structured filters (`tag:`, `pid:`, `tid:`, `level:`, `"phrase"`, `!negation`, `/regex/i`), and live inline match highlighting.
+- **Fast substring, SIMD fuzzy & structured search with match highlighting**: Case-insensitive exact substring matching by default (like `purr` v2's `--exact`), opt-in SIMD fuzzy search (`~term` via `nucleo-matcher`), `|` OR and `^`/`$` anchors, structured filters (`tag:`, `pid:`, `tid:`, `level:`, `"phrase"`, `!negation`, `/regex/i`), and live inline match highlighting.
 - **Multiline stack-trace awareness**: Continuation lines (Java/Kotlin exceptions, `at ...`, `Caused by:`) stay grouped with their parent entry so filtering and jumping never lose stack context.
 - **$O(1)$ Unique Mode (`Ctrl-U`)**: Instant in-memory log deduplication with repeat counts (fixes Issue #10).
 - **Live Stats & Noisy-Tag Inspector (`F8`)**: Real-time level counts, ingestion rate, ring-buffer usage, and Top-N tags with one-key include/exclude filtering.
-- **Bookmarks, Error Jump & Relative Time Deltas**: Bookmark key lines (`Ctrl-B`), jump across errors (`Alt-E`), toggle `+12ms` inter-line deltas (`Alt-T`), and soft-wrap long lines (`Alt-W`).
+- **Bookmarks, Error Jump & Relative Time Deltas**: Bookmark key lines (`Ctrl-B`), jump across bookmarks (`Alt-,` / `Alt-.`) and errors (`Alt-E`), toggle `+12ms` inter-line deltas (`Alt-T`), and soft-wrap long lines (`Alt-W`).
 - **Themes, Presets & TOML Config**: Built-in themes (`dark`, `light`, `high-contrast`, `solarized`), built-in Android debugging presets (`crashes`, `anr`, `gc`, `oom`, `strictmode`), and `~/.config/purr/config.toml`.
-- **Offline files, `.gz`, Android `bugreport-*.zip` & piped stdin**: Inspect plain logs, gzipped logs, or full Android bugreport zips with `purr -f`, or pipe streams via `adb logcat | purr`.
+- **Offline files, `.gz`, Android `bugreport-*.zip` & piped stdin**: Inspect plain logs, gzipped logs, or full Android bugreport zips with `purr -f`, or pipe streams via `adb logcat -d | purr` (and live streaming `adb logcat | purr`).
 - **Built-in clipboard & OSC-52**: Auto-detects `pbcopy`, `wl-copy`, `xclip`, and `xsel`, with built-in OSC-52 fallback (including `tmux`/`screen` DCS wrapping).
 - **App package filtering & log export**: Scope live logs with `--package com.example.app`, and export filtered views as plain text (`Ctrl-E`) or JSONL (`Ctrl-Alt-E`).
 
@@ -110,8 +110,9 @@ purr -f logcat.txt
 purr -f logcat.txt.gz
 purr -f bugreport-pixel-2026-01-01.zip
 
-# Pipe logs from stdin
+# Pipe logs from stdin (snapshot or live streaming)
 adb logcat -d | purr
+adb logcat | purr
 ```
 
 ### CLI Flags
@@ -169,6 +170,8 @@ Multiple space-separated terms are combined with logical **AND**, and matching s
 | Syntax | Example | Behavior |
 | --- | --- | --- |
 | Substring term (default) | `NullPointer`, `'exact`, `"failed to bind"` | Case-insensitive exact substring match (like `purr` v2 `--exact`) |
+| Prefix / suffix anchor | `^FATAL`, `timeout$` | Anchor match to start (`^`) or end (`$`) of message/line |
+| Logical OR | `crash \| anr` | Match either left or right clause (`\|` operator) |
 | Fuzzy term | `~actmgr` | Opt-in SIMD fuzzy match (`nucleo-matcher`) across log line |
 | Tag filter | `tag:ActivityManager` | Match entries by log tag (supports `tag:"My Tag"`) |
 | PID / TID filter | `pid:1234`, `tid:5678` | Match entries by process ID or thread ID |
@@ -215,7 +218,7 @@ Multiple space-separated terms are combined with logical **AND**, and matching s
 | `Ctrl-J` | Toggle sort order between Chronological (default) and Relevance |
 | `Ctrl-U` | Toggle $O(1)$ Unique Mode (deduplicates repeated messages with repeat counts) |
 | `Ctrl-B` | Toggle bookmark on the current log entry |
-| `Alt-]` / `Alt-[` | Jump to next / previous bookmarked entry |
+| `Alt-,` / `Alt-.` | Jump to previous / next bookmarked entry (`Alt-]` also works for next) |
 | `Alt-E` / `Alt-Shift-E` | Jump to next / previous `Error` or `Fatal` entry |
 
 ### Query Shortcuts & History
@@ -280,13 +283,13 @@ Patches are welcome! See [`docs/contributing.md`](docs/contributing.md) for cont
 ## License
 
 ```text
-Copyright 2022 Google LLC
+Copyright 2022-2026 Google LLC
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-    http://www.apache.org/licenses/LICENSE-2.0
+    https://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,

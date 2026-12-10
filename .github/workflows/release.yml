@@ -4,9 +4,10 @@ on:
   push:
     tags:
       - "v*"
+      - "[0-9].*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -45,6 +46,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_VER="${TAG#v}"
+          CARGO_VER="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
+            echo "Tag version ($TAG_VER from $TAG) does not match Cargo.toml version ($CARGO_VER)" >&2
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -64,34 +78,53 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }}
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
 
       - name: Package tar.gz archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p dist staging
-          cp "target/${{ matrix.target }}/release/purr" staging/
+          cp "target/${TARGET}/release/purr" staging/
           cp README.md LICENSE staging/
-          tar -czf "dist/purr-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C staging .
+          tar -czf "dist/purr-${TAG}-${TARGET}.tar.gz" -C staging .
 
       - name: Package zip archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
           New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/purr.exe" staging/
+          Copy-Item "target/$env:TARGET/release/purr.exe" staging/
           Copy-Item README.md, LICENSE staging/
-          Compress-Archive -Path staging/* -DestinationPath "dist/purr-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path staging/* -DestinationPath "dist/purr-$env:TAG-$env:TARGET.zip"
 
       - name: Build Debian package (.deb)
         if: matrix.deb
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS_ARM64: ${{ matrix.cross_linux_arm64 || false }}
         run: |
           set -euo pipefail
-          cargo install cargo-deb --locked
-          cargo deb --no-build --target "${{ matrix.target }}" --output dist/
+          cargo install cargo-deb --version 2.11.0 --locked
+          if [[ "$CROSS_ARM64" == "true" ]]; then
+            # dpkg-shlibdeps cannot resolve arm64 $auto shlibs on an amd64 runner without
+            # multiarch arm64 apt repos; substitute an explicit libc6 dependency after build.
+            python3 -c '
+          import pathlib
+          p = pathlib.Path("Cargo.toml")
+          p.write_text(p.read_text().replace("depends = \"$auto\"", "depends = \"libc6\"", 1))
+          '
+          fi
+          cargo deb --no-build --no-strip --target "$TARGET" --output dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -103,6 +136,8 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -117,18 +152,23 @@ jobs:
       - name: Generate Homebrew formula (purr.rb) from source tarball
         id: homebrew
         shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
-          TARBALL_URL="https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz"
+          TARBALL_URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
           curl -fsSL "$TARBALL_URL" -o source.tar.gz
           SRC_SHA256="$(sha256sum source.tar.gz | awk '{print $1}')"
           rm -f source.tar.gz
 
-          sed \
-            -e "s|url \".*\"|url \"${TARBALL_URL}\"|" \
-            -e "s|sha256 \".*\"|sha256 \"${SRC_SHA256}\"|" \
-            packaging/homebrew/purr.rb > artifacts/purr.rb
+          TARBALL_URL="$TARBALL_URL" SRC_SHA256="$SRC_SHA256" python3 - << 'EOF'
+          import os, pathlib, re
+          src = pathlib.Path("packaging/homebrew/purr.rb").read_text()
+          src = re.sub(r'^  url ".*"$', f'  url "{os.environ["TARBALL_URL"]}"', src, count=1, flags=re.M)
+          src = re.sub(r'^  sha256 ".*"$', f'  sha256 "{os.environ["SRC_SHA256"]}"', src, count=1, flags=re.M)
+          pathlib.Path("artifacts/purr.rb").write_text(src)
+          EOF
 
           ruby -c artifacts/purr.rb
           echo "tarball_url=${TARBALL_URL}" >> "$GITHUB_OUTPUT"
