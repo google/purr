@@ -37,9 +37,7 @@ use crate::adb::sanitize::{
     sanitize_filename_component, validate_extra_logcat_args, validate_logcat_timestamp,
     validate_package_name,
 };
-use crate::adb::{
-    AdbClient, BoxFuture, LogcatStreamConfig, LogcatStreamEvent, LogcatStreamHandle,
-};
+use crate::adb::{AdbClient, BoxFuture, LogcatStreamConfig, LogcatStreamEvent, LogcatStreamHandle};
 use crate::model::{AdbCommandResult, ConnectionState, DeviceInfo, DeviceState, LogEntry};
 
 /// Bounded channel capacity for logcat stream batches.
@@ -485,7 +483,10 @@ impl BoundaryDeduper {
                     self.last_valid_ts = Some(ts.clone());
                     self.emitted_at_last_ts.clear();
                 }
-                *self.emitted_at_last_ts.entry(entry.raw.clone()).or_insert(0) += 1;
+                *self
+                    .emitted_at_last_ts
+                    .entry(entry.raw.clone())
+                    .or_insert(0) += 1;
             }
         }
 
@@ -518,11 +519,7 @@ async fn run_logcat_stream_loop(
             break;
         }
 
-        let args = build_logcat_args(
-            &config.serial,
-            &config.extra_args,
-            deduper.last_valid_ts(),
-        );
+        let args = build_logcat_args(&config.serial, &config.extra_args, deduper.last_valid_ts());
 
         let mut cmd = Command::new(&adb_path);
         cmd.args(&args)
@@ -657,10 +654,12 @@ async fn run_logcat_stream_loop(
             }
         }
 
-        if !batch.is_empty() && !cancelled && !receiver_closed {
-            if tx.send(LogcatStreamEvent::Batch(batch)).await.is_err() {
-                receiver_closed = true;
-            }
+        if !batch.is_empty()
+            && !cancelled
+            && !receiver_closed
+            && tx.send(LogcatStreamEvent::Batch(batch)).await.is_err()
+        {
+            receiver_closed = true;
         }
 
         if cancelled || receiver_closed {
@@ -1013,10 +1012,19 @@ exit 1
             }
         }
 
-        assert_eq!(first_count, 1, "replayed boundary FirstTag line must be deduplicated");
-        assert_eq!(cont_count, 1, "replayed boundary stack frame must be deduplicated");
+        assert_eq!(
+            first_count, 1,
+            "replayed boundary FirstTag line must be deduplicated"
+        );
+        assert_eq!(
+            cont_count, 1,
+            "replayed boundary stack frame must be deduplicated"
+        );
         assert!(saw_reconnecting, "expected Reconnecting state after EOF");
-        assert!(saw_same_ms_new, "expected genuinely new line at boundary ms to be emitted");
+        assert!(
+            saw_same_ms_new,
+            "expected genuinely new line at boundary ms to be emitted"
+        );
         assert!(saw_second, "expected SecondTag entry after reconnect");
 
         let reconnect_args = std::fs::read_to_string(&reconnect_marker).unwrap();

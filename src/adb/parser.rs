@@ -312,9 +312,7 @@ pub fn parse_devices_output(stdout: &str) -> Vec<DeviceInfo> {
     let mut devices = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("List of devices")
-            || trimmed.starts_with("* ")
+        if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with("* ")
         {
             continue;
         }
@@ -451,7 +449,11 @@ mod tests {
             "01-15 12:34:56.789 1234 5678 I TagWithoutColon",
         ] {
             let e = parse_logcat_line(raw, 99);
-            assert_eq!(e.level, LogLevel::Unknown, "expected raw fallback for: {raw:?}");
+            assert_eq!(
+                e.level,
+                LogLevel::Unknown,
+                "expected raw fallback for: {raw:?}"
+            );
             assert_eq!(e.timestamp, None);
             assert_eq!(e.pid, None);
             assert_eq!(e.tid, None);

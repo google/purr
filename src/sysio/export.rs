@@ -127,9 +127,8 @@ fn create_unique_export_file(
             Ok(file) => return Ok((path, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to create export file {}", path.display())
-                });
+                return Err(err)
+                    .with_context(|| format!("failed to create export file {}", path.display()));
             }
         }
     }
@@ -155,8 +154,8 @@ fn write_entries_with_format<W: Write>(
         }
         ExportFormat::Jsonl => {
             for entry in entries {
-                let json = serde_json::to_string(entry)
-                    .context("failed to serialize LogEntry as JSON")?;
+                let json =
+                    serde_json::to_string(entry).context("failed to serialize LogEntry as JSON")?;
                 writer.write_all(json.as_bytes())?;
                 writer.write_all(b"\n")?;
             }
@@ -188,9 +187,8 @@ pub fn export_logs_to_path_with_format(
     format: ExportFormat,
 ) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create export directory {}", parent.display())
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create export directory {}", parent.display()))?;
     }
     let file = File::create(path)
         .with_context(|| format!("failed to create export file {}", path.display()))?;
@@ -215,9 +213,8 @@ pub fn export_logs(lines: &[String], output_dir: &Path, prefix: &str) -> Result<
 /// Writes raw `lines` cleanly to an explicit target `path`.
 pub fn export_logs_to_path(lines: &[String], path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create export directory {}", parent.display())
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create export directory {}", parent.display()))?;
     }
     let file = File::create(path)
         .with_context(|| format!("failed to create export file {}", path.display()))?;
@@ -237,8 +234,18 @@ pub fn export_logs_to_path(lines: &[String], path: &Path) -> Result<()> {
 /// Automatically detects and decompresses `.gz` files and Android `bugreport-*.zip` archives
 /// (with a 256 MiB decompression safety cap), preserving multiline stack-trace metadata.
 pub fn read_logs_from_file(path: &Path) -> Result<Vec<LogEntry>> {
-    let mut file = File::open(path)
-        .with_context(|| format!("failed to open log file {}", path.display()))?;
+    let mut file = File::open(path).map_err(|err| {
+        let looks_like_flag = path.to_str().is_some_and(|s| s.starts_with('-'));
+        if err.kind() == io::ErrorKind::NotFound && looks_like_flag {
+            anyhow::Error::new(err).context(format!(
+                "failed to open log file {}\nnote: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used",
+                path.display()
+            ))
+        } else {
+            anyhow::Error::new(err)
+                .context(format!("failed to open log file {}", path.display()))
+        }
+    })?;
 
     let mut magic = [0u8; 4];
     let magic_len = file
@@ -252,8 +259,8 @@ pub fn read_logs_from_file(path: &Path) -> Result<Vec<LogEntry>> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
 
-    let is_gzip = ext.as_deref() == Some("gz")
-        || (magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b);
+    let is_gzip =
+        ext.as_deref() == Some("gz") || (magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b);
     let is_zip = ext.as_deref() == Some("zip")
         || (magic_len >= 4
             && magic[0] == b'P'
@@ -612,12 +619,16 @@ mod tests {
                 .unwrap();
 
             zw.start_file("FS/data/misc/logd/logcat", opts).unwrap();
-            zw.write_all(b"04-19 14:21:00.002  100  101 E NewTag: crash\n\tat Foo.bar(Foo.java:1)\n")
-                .unwrap();
+            zw.write_all(
+                b"04-19 14:21:00.002  100  101 E NewTag: crash\n\tat Foo.bar(Foo.java:1)\n",
+            )
+            .unwrap();
 
             zw.start_file("bugreport-pixel9-2026.txt", opts).unwrap();
-            zw.write_all(b"------ SYSTEM LOG (logcat) ------\n04-19 14:22:00.003  1  2 I Ignored: txt\n")
-                .unwrap();
+            zw.write_all(
+                b"------ SYSTEM LOG (logcat) ------\n04-19 14:22:00.003  1  2 I Ignored: txt\n",
+            )
+            .unwrap();
 
             zw.finish().unwrap();
         }
@@ -683,6 +694,25 @@ Total PSS: 123456K
         assert!(
             format!("{err:#}").contains("safety limit"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn missing_dash_prefixed_file_prints_v3_migration_hint() {
+        let err = read_logs_from_file(Path::new("--reverse")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("note: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used"),
+            "expected v3 migration hint, got: {msg}"
+        );
+
+        let regular_err =
+            read_logs_from_file(Path::new("definitely_nonexistent_purr_log_12345.log"))
+                .unwrap_err();
+        let regular_msg = format!("{regular_err:#}");
+        assert!(
+            !regular_msg.contains("fzf is no longer used"),
+            "unexpected fzf hint for regular missing file: {regular_msg}"
         );
     }
 }

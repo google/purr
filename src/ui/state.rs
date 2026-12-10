@@ -426,7 +426,9 @@ impl AppState {
         let next = if delta < 0 {
             self.selected_index.saturating_sub(delta.unsigned_abs())
         } else {
-            self.selected_index.saturating_add(delta as usize).min(max_idx)
+            self.selected_index
+                .saturating_add(delta as usize)
+                .min(max_idx)
         };
         if next != self.selected_index {
             self.selected_index = next;

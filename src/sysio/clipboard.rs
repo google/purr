@@ -80,7 +80,8 @@ fn format_osc52_encoded(encoded: &str, in_tmux: bool, in_screen: bool) -> String
         if encoded.len() <= SCREEN_DCS_CHUNK_LEN {
             return format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\");
         }
-        let mut out = String::with_capacity(encoded.len() + (encoded.len() / SCREEN_DCS_CHUNK_LEN + 2) * 8);
+        let mut out =
+            String::with_capacity(encoded.len() + (encoded.len() / SCREEN_DCS_CHUNK_LEN + 2) * 8);
         let chunks: Vec<&str> = encoded
             .as_bytes()
             .chunks(SCREEN_DCS_CHUNK_LEN)
@@ -121,8 +122,9 @@ pub fn copy_to_clipboard(text: &str, mode: &ClipboardMode) -> Result<String> {
             if program.trim().is_empty() {
                 bail!("external clipboard program cannot be empty");
             }
-            pipe_to_command(program, args, text)
-                .with_context(|| format!("failed to copy via external clipboard command '{program}'"))?;
+            pipe_to_command(program, args, text).with_context(|| {
+                format!("failed to copy via external clipboard command '{program}'")
+            })?;
             Ok(program.clone())
         }
         ClipboardMode::Auto => copy_auto(text),

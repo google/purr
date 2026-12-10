@@ -56,6 +56,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(ref path) = cli.file {
+        if !path.exists() && path.to_str().is_some_and(|s| s.starts_with('-')) {
+            anyhow::bail!(
+                "failed to open log file {}: No such file or directory\nnote: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used",
+                path.display()
+            );
+        }
+    }
+
     install_panic_hook();
 
     let config = AppConfig::from_env_and_cli(&cli);

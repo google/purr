@@ -120,9 +120,8 @@ fn bugreport_zip_auto_extraction_and_jsonl_export_roundtrip() {
     // Export as JSONL and verify every line is valid JSON with expected fields
     let out_dir = dir.path().join("exports");
     let refs: Vec<&_> = entries.iter().collect();
-    let jsonl_path =
-        export_logs_with_format(&out_dir, &refs, "crash_export", ExportFormat::Jsonl)
-            .expect("export jsonl");
+    let jsonl_path = export_logs_with_format(&out_dir, &refs, "crash_export", ExportFormat::Jsonl)
+        .expect("export jsonl");
     assert_eq!(
         jsonl_path.extension().and_then(|e| e.to_str()),
         Some("jsonl")
@@ -179,9 +178,9 @@ stream = "error"
     let mut state = AppState::new(&cli, &config);
     // Simulate --package active with 0 running PIDs: MUST match 0 lines, NOT flood all logs!
     state.package_pids = Some(Vec::new());
-    state.store.push_batch(purr::adb::parse_logcat_lines(
-        MULTILINE_SAMPLE.lines(),
-    ));
+    state
+        .store
+        .push_batch(purr::adb::parse_logcat_lines(MULTILINE_SAMPLE.lines()));
     state.recompute_filter();
     assert_eq!(
         state.filtered.len(),
@@ -281,5 +280,8 @@ fn sort_mode_relevance_and_trim_interaction() {
     };
     let res = store.filter(&q, &opts);
     assert_eq!(res.len(), 1);
-    assert_eq!(store.get_by_id(res[0].entry_id).unwrap().tag, "SystemServer");
+    assert_eq!(
+        store.get_by_id(res[0].entry_id).unwrap().tag,
+        "SystemServer"
+    );
 }

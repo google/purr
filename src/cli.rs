@@ -30,7 +30,12 @@ pub const DEFAULT_MAX_LINES: usize = 500_000;
 )]
 pub struct CliArgs {
     /// Initial search query string upon launch.
-    #[arg(short = 'q', long = "query", default_value = "", allow_hyphen_values = true)]
+    #[arg(
+        short = 'q',
+        long = "query",
+        default_value = "",
+        allow_hyphen_values = true
+    )]
     pub query: String,
 
     /// Disable the instruction preview panel on launch.
@@ -55,7 +60,7 @@ pub struct CliArgs {
     pub serial: Option<String>,
 
     /// Read logs from an offline logcat file (`.log`, `.txt`, `.gz`, or Android `bugreport-*.zip`).
-    #[arg(short = 'f', long = "file")]
+    #[arg(short = 'f', long = "file", allow_hyphen_values = true)]
     pub file: Option<PathBuf>,
 
     /// Filter logs to a specific Android package name (resolves PIDs via `pidof`).
@@ -167,5 +172,11 @@ mod tests {
         assert_eq!(args.file, Some(PathBuf::from("/tmp/log.txt")));
         assert_eq!(args.package.as_deref(), Some("com.example.app"));
         assert_eq!(args.max_lines, 100_000);
+    }
+
+    #[test]
+    fn allows_hyphen_value_for_legacy_fzf_file_hint() {
+        let args = CliArgs::parse_from(["purr", "-f", "--reverse"]);
+        assert_eq!(args.file, Some(PathBuf::from("--reverse")));
     }
 }

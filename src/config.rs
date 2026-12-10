@@ -328,7 +328,10 @@ mod tests {
     #[test]
     fn history_path_ends_with_history_txt() {
         let path = resolve_history_path();
-        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("history.txt"));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("history.txt")
+        );
     }
 
     #[test]

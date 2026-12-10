@@ -75,7 +75,10 @@ impl SecureTempFile {
             }
         }
 
-        bail!("failed to allocate unique temporary file in {}", dir.display())
+        bail!(
+            "failed to allocate unique temporary file in {}",
+            dir.display()
+        )
     }
 
     fn path(&self) -> &Path {
@@ -175,17 +178,18 @@ mod tests {
         let script = dir.path().join("fake_editor.sh");
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\ncp \"$1\" \"{}\"\n",
-                copied_path.display()
-            ),
+            format!("#!/bin/sh\ncp \"$1\" \"{}\"\n", copied_path.display()),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let lines = vec![
             format!("safe line; touch {}", pwn_path.display()),
-            format!("$(touch {}) `touch {}`", pwn_path.display(), pwn_path.display()),
+            format!(
+                "$(touch {}) `touch {}`",
+                pwn_path.display(),
+                pwn_path.display()
+            ),
         ];
 
         let spec = EditorSpec {
@@ -212,7 +216,10 @@ mod tests {
         };
         let err = open_in_editor(&["hello".to_owned()], &spec);
         assert!(err.is_err(), "non-existent literal program name must fail");
-        assert!(!pwn_path.exists(), "shell metacharacters in editor must not execute");
+        assert!(
+            !pwn_path.exists(),
+            "shell metacharacters in editor must not execute"
+        );
     }
 
     #[cfg(unix)]

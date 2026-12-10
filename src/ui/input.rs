@@ -28,8 +28,12 @@ use crate::ui::state::{char_to_byte_index, ActiveModal, AppState, DEFAULT_TOAST_
 pub enum UiAction {
     RefreshDevices,
     SelectDevice(String),
-    RunAdbCommand { command: String },
-    FetchAdbCommandHelp { command: String },
+    RunAdbCommand {
+        command: String,
+    },
+    FetchAdbCommandHelp {
+        command: String,
+    },
     ClearLogcat,
     CopyLines(Vec<String>),
     OpenInEditor {
@@ -156,8 +160,7 @@ fn handle_history_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction
         }
         KeyCode::Down => {
             if !entries.is_empty() {
-                state.history_modal_index =
-                    (state.history_modal_index + 1).min(entries.len() - 1);
+                state.history_modal_index = (state.history_modal_index + 1).min(entries.len() - 1);
             }
             Vec::new()
         }
@@ -454,7 +457,10 @@ fn handle_main_key(
                 {
                     let updated = add_tag_to_query(&state.query, &tag);
                     state.set_query(updated, true);
-                    state.set_toast(Toast::info(format!("Added tag:{tag}")), DEFAULT_TOAST_DURATION);
+                    state.set_toast(
+                        Toast::info(format!("Added tag:{tag}")),
+                        DEFAULT_TOAST_DURATION,
+                    );
                 } else {
                     state.set_toast(
                         Toast::warning("No tag on selected line"),
@@ -747,9 +753,7 @@ fn handle_main_key(
                     state.trim_timestamp = entry.timestamp.clone();
                     state.scroll_lock = false;
                     state.filter_dirty = true;
-                    let label = entry
-                        .timestamp
-                        .unwrap_or_else(|| format!("#{}", entry.id));
+                    let label = entry.timestamp.unwrap_or_else(|| format!("#{}", entry.id));
                     state.set_toast(
                         Toast::info(format!("Trimmed logs to >= {label}")),
                         DEFAULT_TOAST_DURATION,

@@ -24,9 +24,7 @@ use crate::adb::sanitize::{
     sanitize_filename_component, validate_extra_logcat_args, validate_logcat_timestamp,
     validate_package_name,
 };
-use crate::adb::{
-    AdbClient, BoxFuture, LogcatStreamConfig, LogcatStreamEvent, LogcatStreamHandle,
-};
+use crate::adb::{AdbClient, BoxFuture, LogcatStreamConfig, LogcatStreamEvent, LogcatStreamHandle};
 use crate::model::{AdbCommandResult, ConnectionState, DeviceInfo};
 
 /// In-memory mock [`AdbClient`] for unit, integration, and TUI tests.
@@ -50,9 +48,7 @@ impl AdbClient for MockAdbClient {
 
     fn get_device_info<'a>(&'a self, serial: &'a str) -> BoxFuture<'a, Result<DeviceInfo>> {
         let found = self.devices.iter().find(|d| d.serial == serial).cloned();
-        Box::pin(async move {
-            found.ok_or_else(|| anyhow!("mock device {serial:?} not found"))
-        })
+        Box::pin(async move { found.ok_or_else(|| anyhow!("mock device {serial:?} not found")) })
     }
 
     fn spawn_logcat_stream(&self, config: LogcatStreamConfig) -> Result<LogcatStreamHandle> {

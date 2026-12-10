@@ -791,7 +791,11 @@ fn boundary_and_position_bonus(haystack: &str, needle: &str, pos: usize) -> u32 
     let bytes = haystack.as_bytes();
 
     // Leading word boundary (start of string or non-alphanumeric before match).
-    if pos == 0 || !bytes.get(pos - 1).is_some_and(|b| b.is_ascii_alphanumeric()) {
+    if pos == 0
+        || !bytes
+            .get(pos - 1)
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
         bonus += 30;
     }
 
@@ -895,7 +899,14 @@ mod tests {
         assert_eq!(h1, e2.dedup_hash);
         let e3 = make_entry(None, Some(300), Some(301), LogLevel::Error, "TagB", "boom");
         let h3 = e3.dedup_hash;
-        let e4 = make_entry(None, Some(400), Some(401), LogLevel::Warning, "TagC", "other");
+        let e4 = make_entry(
+            None,
+            Some(400),
+            Some(401),
+            LogLevel::Warning,
+            "TagC",
+            "other",
+        );
         let h4 = e4.dedup_hash;
 
         let id1 = store.push(e1);
@@ -1019,10 +1030,16 @@ mod tests {
         assert!(matches!(&q.clauses[11].term, QueryTerm::Tid(5678)));
 
         assert!(!q.clauses[12].negated);
-        assert!(matches!(&q.clauses[12].term, QueryTerm::Level(LogLevel::Warning)));
+        assert!(matches!(
+            &q.clauses[12].term,
+            QueryTerm::Level(LogLevel::Warning)
+        ));
 
         assert!(!q.clauses[13].negated);
-        assert!(matches!(&q.clauses[13].term, QueryTerm::Level(LogLevel::Error)));
+        assert!(matches!(
+            &q.clauses[13].term,
+            QueryTerm::Level(LogLevel::Error)
+        ));
 
         assert!(!q.clauses[14].negated);
         assert!(matches!(&q.clauses[14].term, QueryTerm::Regex(_)));
@@ -1389,7 +1406,10 @@ mod tests {
 
     #[test]
     fn add_and_toggle_tag_helpers() {
-        assert_eq!(add_tag_to_query("", "ActivityManager"), "tag:ActivityManager");
+        assert_eq!(
+            add_tag_to_query("", "ActivityManager"),
+            "tag:ActivityManager"
+        );
         assert_eq!(
             add_tag_to_query("crash", "ActivityManager"),
             "crash tag:ActivityManager"
@@ -1455,7 +1475,8 @@ mod tests {
         }
 
         // Overlapping / adjacent spans merged into non-overlapping sorted ranges
-        let spans = compute_match_spans(&entry, &parse_query(r#""NullPointer" "PointerException""#));
+        let spans =
+            compute_match_spans(&entry, &parse_query(r#""NullPointer" "PointerException""#));
         assert_eq!(spans.len(), 1);
         assert_eq!(
             &entry.message[spans[0].0..spans[0].1],
@@ -1513,10 +1534,38 @@ mod tests {
         // 2: Error, TagA, "b"
         // 3: Error, TagB, "c"
         // 4: Warning, TagA, "b" (same tag, different level/hash)
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Info, "TagB", "a"));
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Error, "TagA", "b"));
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Error, "TagB", "c"));
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Warning, "TagA", "b"));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Info,
+            "TagB",
+            "a",
+        ));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Error,
+            "TagA",
+            "b",
+        ));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Error,
+            "TagB",
+            "c",
+        ));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Warning,
+            "TagA",
+            "b",
+        ));
 
         let s = store.stats(10);
         assert_eq!(s.total, 4);
@@ -1546,7 +1595,14 @@ mod tests {
         assert_eq!(s_top1.top_tags[0].tag, "TagA");
 
         // Push 5th entry (Fatal, TagC) -> evicts entry 1 (Info, TagB)
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Fatal,
+            "TagC",
+            "d",
+        ));
         let s2 = store.stats(10);
         assert_eq!(s2.total, 4);
         assert_eq!(s2.level_counts[LogLevel::Info.index()], 0);
@@ -1572,9 +1628,30 @@ mod tests {
         );
 
         // Push 3 more TagC entries -> evicts TagA, TagB, TagA so only TagC remains
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
-        store.push(make_entry(None, Some(1), Some(1), LogLevel::Fatal, "TagC", "d"));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Fatal,
+            "TagC",
+            "d",
+        ));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Fatal,
+            "TagC",
+            "d",
+        ));
+        store.push(make_entry(
+            None,
+            Some(1),
+            Some(1),
+            LogLevel::Fatal,
+            "TagC",
+            "d",
+        ));
         let s3 = store.stats(10);
         assert_eq!(s3.total, 4);
         assert_eq!(s3.unique_templates, 1);

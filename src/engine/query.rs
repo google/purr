@@ -65,7 +65,9 @@ fn tokenize(input: &str) -> Vec<RawToken<'_>> {
             i += 1;
             let mut body = String::new();
             while i < len {
-                if bytes[i] == b'\\' && i + 1 < len && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\\')
+                if bytes[i] == b'\\'
+                    && i + 1 < len
+                    && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\\')
                 {
                     body.push(bytes[i + 1] as char);
                     i += 2;

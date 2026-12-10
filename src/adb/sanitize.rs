@@ -79,9 +79,7 @@ pub fn validate_logcat_timestamp(ts: &str) -> bool {
     let b = ts.as_bytes();
     match b.len() {
         18 => validate_mmdd_time(b),
-        23 => {
-            b[0..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' && validate_mmdd_time(&b[5..])
-        }
+        23 => b[0..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' && validate_mmdd_time(&b[5..]),
         _ => false,
     }
 }
@@ -164,8 +162,14 @@ mod tests {
             sanitize_filename_component("google/husky/husky:14"),
             "google_husky_husky_14"
         );
-        assert_eq!(sanitize_filename_component("emulator-5554"), "emulator-5554");
-        assert_eq!(sanitize_filename_component("192.168.1.5:5555"), "192.168.1.5_5555");
+        assert_eq!(
+            sanitize_filename_component("emulator-5554"),
+            "emulator-5554"
+        );
+        assert_eq!(
+            sanitize_filename_component("192.168.1.5:5555"),
+            "192.168.1.5_5555"
+        );
 
         // Path traversal attempts
         let traversal = sanitize_filename_component("../../etc/passwd");

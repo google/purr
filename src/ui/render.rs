@@ -420,7 +420,11 @@ fn render_log_viewport(
                 &match_spans,
                 h_scroll,
                 false, // compact main viewport (no TID)
-                if state.line_wrap { None } else { Some(row_width) },
+                if state.line_wrap {
+                    None
+                } else {
+                    Some(row_width)
+                },
                 palette,
             );
             lines.push(line);
@@ -464,11 +468,7 @@ fn render_column_header(
         }
     } else {
         let bm_pad = if state.bookmarks.is_empty() { "" } else { " " };
-        let delta_col = if state.relative_time {
-            "   DELTA "
-        } else {
-            ""
-        };
+        let delta_col = if state.relative_time { "   DELTA " } else { "" };
         format!(
             "  {bm_pad}{delta_col}{:<12} {:>5}  LVL  {:<width$}  MESSAGE",
             "TIME",
@@ -624,11 +624,8 @@ fn format_log_line(
         let msg_base = palette.message_base_style(entry.level, is_cursor);
         let mut msg_spans = parse_ansi_line(&entry.message, msg_base);
         if !match_spans.is_empty() {
-            msg_spans = apply_highlight_spans(
-                msg_spans,
-                match_spans,
-                palette.match_highlight_style(),
-            );
+            msg_spans =
+                apply_highlight_spans(msg_spans, match_spans, palette.match_highlight_style());
         }
         if h_scroll > 0 {
             msg_spans = apply_horizontal_scroll(msg_spans, h_scroll);
@@ -642,11 +639,8 @@ fn format_log_line(
         };
         let mut raw_spans = parse_ansi_line(&entry.raw, base);
         if !match_spans.is_empty() {
-            raw_spans = apply_highlight_spans(
-                raw_spans,
-                match_spans,
-                palette.match_highlight_style(),
-            );
+            raw_spans =
+                apply_highlight_spans(raw_spans, match_spans, palette.match_highlight_style());
         }
         if h_scroll > 0 {
             raw_spans = apply_horizontal_scroll(raw_spans, h_scroll);
@@ -792,9 +786,7 @@ fn render_preview_pane(
         PreviewMode::CurrentStreamContext => {
             " F9 Context (Current Stream) — Shift-↑/↓ scroll · Ctrl-P close "
         }
-        PreviewMode::VerboseContext => {
-            " F10 Context (Verbose) — Shift-↑/↓ scroll · Ctrl-P close "
-        }
+        PreviewMode::VerboseContext => " F10 Context (Verbose) — Shift-↑/↓ scroll · Ctrl-P close ",
     };
 
     let block = Block::default()
@@ -831,9 +823,10 @@ fn render_preview_pane(
         None
     };
 
-    let window = state
-        .active_store()
-        .context_window(target_id, state.context_radius, stream_filter);
+    let window =
+        state
+            .active_store()
+            .context_window(target_id, state.context_radius, stream_filter);
 
     if window.is_empty() {
         let p = Paragraph::new(Line::from(Span::styled(
@@ -887,7 +880,10 @@ fn render_preview_pane(
     };
     state.last_preview_scroll.set(scroll);
 
-    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), content_area);
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll as u16, 0)),
+        content_area,
+    );
 
     if has_scrollbar {
         let mut sb_state = ScrollbarState::new(window.len()).position(scroll);
@@ -902,12 +898,7 @@ fn render_preview_pane(
     }
 }
 
-fn render_search_bar(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    palette: &ThemePalette,
-) {
+fn render_search_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
     let bg = Style::default().bg(palette.surface_bg);
     let prompt = " ❯ ";
     let prompt_width = prompt.width();
@@ -1054,7 +1045,11 @@ pub fn slice_query_window(query: &str, cursor_char_idx: usize, max_cols: usize) 
     (visible, cols_before)
 }
 
-fn modal_block<'a>(title: &'a str, border_color: ratatui::style::Color, palette: &ThemePalette) -> Block<'a> {
+fn modal_block<'a>(
+    title: &'a str,
+    border_color: ratatui::style::Color,
+    palette: &ThemePalette,
+) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1075,7 +1070,8 @@ fn render_device_picker_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let desired_h = (state.devices.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
+    let desired_h =
+        (state.devices.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
     let popup = centered_rect_fixed_height(72, desired_h.max(7), area);
     frame.render_widget(Clear, popup);
 
@@ -1192,7 +1188,12 @@ fn render_history_modal(
         let start = state
             .history_modal_index
             .saturating_sub(max_items.saturating_sub(1));
-        for (offset, item) in entries.iter().skip(start).take(max_items.max(1)).enumerate() {
+        for (offset, item) in entries
+            .iter()
+            .skip(start)
+            .take(max_items.max(1))
+            .enumerate()
+        {
             let idx = start + offset;
             let is_selected = idx == state.history_modal_index;
             let style = if is_selected {
@@ -1286,12 +1287,7 @@ fn proportion_bar(ratio: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
-fn render_stats_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    palette: &ThemePalette,
-) {
+fn render_stats_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
     let stats = state.active_store().stats(15);
     let tags = if state.stats_top_tags.is_empty() {
         &stats.top_tags
@@ -1421,7 +1417,10 @@ fn render_stats_modal(
             let tag_col = palette.tag_color(&stat.tag);
 
             lines.push(Line::from(vec![
-                Span::styled(if is_selected { "▎ " } else { "  " }, style.fg(palette.accent)),
+                Span::styled(
+                    if is_selected { "▎ " } else { "  " },
+                    style.fg(palette.accent),
+                ),
                 Span::styled(tag_padded, style.fg(tag_col)),
                 Span::styled("  ", style),
                 Span::styled(bar, style.fg(tag_col)),
@@ -1445,7 +1444,8 @@ fn render_presets_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let desired_h = (state.presets.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
+    let desired_h =
+        (state.presets.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
     let popup = centered_rect_fixed_height(78, desired_h.max(7), area);
     frame.render_widget(Clear, popup);
 
@@ -1503,12 +1503,7 @@ fn render_presets_modal(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_help_modal(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &AppState,
-    palette: &ThemePalette,
-) {
+fn render_help_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: &ThemePalette) {
     let popup = centered_rect(86, 80, area);
     frame.render_widget(Clear, popup);
 

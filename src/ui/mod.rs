@@ -260,20 +260,20 @@ pub async fn run_app(cli: CliArgs, config: AppConfig, adb: Arc<dyn AdbClient>) -
     let mut state = AppState::new(&cli, &config);
 
     // Load persistent query history (0600 XDG path)
-    let mut query_history = match QueryHistory::load(&config.history_path, config.max_history_entries)
-    {
-        Ok(h) => {
-            state.history_entries = h.entries().to_vec();
-            Some(h)
-        }
-        Err(err) => {
-            state.set_toast(
-                Toast::warning(format!("History load failed: {err}")),
-                DEFAULT_TOAST_DURATION,
-            );
-            None
-        }
-    };
+    let mut query_history =
+        match QueryHistory::load(&config.history_path, config.max_history_entries) {
+            Ok(h) => {
+                state.history_entries = h.entries().to_vec();
+                Some(h)
+            }
+            Err(err) => {
+                state.set_toast(
+                    Toast::warning(format!("History load failed: {err}")),
+                    DEFAULT_TOAST_DURATION,
+                );
+                None
+            }
+        };
 
     // Offline file or piped stdin mode
     let piped_stdin = cli.file.is_none() && is_stdin_piped();
@@ -979,7 +979,9 @@ fn save_query_to_history(
 mod tests {
     use super::*;
     use clap::Parser;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use tempfile::tempdir;
@@ -1078,7 +1080,7 @@ mod tests {
         let state = make_state_with_sample_logs();
         assert_eq!(state.preview_mode, PreviewMode::Hidden);
         let screen = render_to_string(&state, 120, 30);
-        assert!(screen.contains("●"));
+        assert!(screen.contains('●'));
         assert!(screen.contains("emulator-5554"));
         assert!(screen.contains("F4 Verb"));
         assert!(!screen.contains("LOCK:OFF"));
@@ -1088,7 +1090,7 @@ mod tests {
         assert!(screen.contains("MESSAGE"));
         assert!(screen.contains("ActivityManager"));
         assert!(screen.contains("CrashHandler"));
-        assert!(screen.contains("❯"));
+        assert!(screen.contains('❯'));
         assert!(screen.contains("F1-F4"));
     }
 
@@ -1208,7 +1210,9 @@ mod tests {
         let mut state = make_state_with_sample_logs();
         state.set_query("NetworkMonitor".into(), false);
         state.recompute_filter();
-        let target_id = state.selected_entry_id().expect("should match NetworkMonitor");
+        let target_id = state
+            .selected_entry_id()
+            .expect("should match NetworkMonitor");
 
         handle_key_event(
             &mut state,
@@ -1373,7 +1377,10 @@ mod tests {
         flush_pending_history(&mut hist, &mut state);
         assert!(state.query_dirty_since.is_none());
         let reloaded = QueryHistory::load(&hist_path, 50).unwrap();
-        assert_eq!(reloaded.entries().first().map(String::as_str), Some("tag:FlushedOnExit"));
+        assert_eq!(
+            reloaded.entries().first().map(String::as_str),
+            Some("tag:FlushedOnExit")
+        );
     }
 
     #[test]
@@ -1543,7 +1550,10 @@ mod tests {
         state.scroll_lock = true;
         handle_key_event(
             &mut state,
-            key(KeyCode::Char('t'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            key(
+                KeyCode::Char('t'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
         );
         assert!(!state.scroll_lock);
 
@@ -1558,7 +1568,9 @@ mod tests {
         assert!(state.selected_ids.is_empty());
 
         // A8: classic ASCII cheetah + Alfred's Cat Facts
-        assert!(CAT_FACTS.iter().any(|l| l.contains("Cat Facts with Alfred")));
+        assert!(CAT_FACTS
+            .iter()
+            .any(|l| l.contains("Cat Facts with Alfred")));
         assert!(CAT_FACTS.iter().any(|l| l.contains("Cheetahs can't roar")));
     }
 
@@ -1612,7 +1624,10 @@ mod tests {
                     }
                 })
             }
-            fn clear_logcat<'a>(&'a self, _serial: &'a str) -> crate::adb::BoxFuture<'a, Result<()>> {
+            fn clear_logcat<'a>(
+                &'a self,
+                _serial: &'a str,
+            ) -> crate::adb::BoxFuture<'a, Result<()>> {
                 Box::pin(async { Ok(()) })
             }
             fn capture_bugreport<'a>(

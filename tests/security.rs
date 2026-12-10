@@ -339,7 +339,8 @@ async fn security_package_name_validation_rejects_injection() {
 #[test]
 fn security_ansi_parser_strips_osc_and_control_injection() {
     // Untrusted logcat line containing OSC title/clipboard injection and CSI clear-screen.
-    let hostile = "hello \x1b]0;pwned-title\x07\x1b]52;c;ZXZpbA==\x07\x1b[2J\x1b[31mred\x1b[0m world";
+    let hostile =
+        "hello \x1b]0;pwned-title\x07\x1b]52;c;ZXZpbA==\x07\x1b[2J\x1b[31mred\x1b[0m world";
     let spans = parse_ansi_line(hostile, ratatui::style::Style::default());
     let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(rendered, "hello red world");

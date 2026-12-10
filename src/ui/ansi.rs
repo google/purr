@@ -125,7 +125,10 @@ pub fn apply_highlight_spans(
                 continue;
             }
             if local_start > cursor {
-                out.push(Span::styled(text[cursor..local_start].to_owned(), span.style));
+                out.push(Span::styled(
+                    text[cursor..local_start].to_owned(),
+                    span.style,
+                ));
             }
             let start_pos = local_start.max(cursor);
             if local_end > start_pos {
@@ -161,7 +164,13 @@ fn apply_sgr(params: &str, base_style: Style, style: &mut Style) {
 
     let codes: Vec<u16> = params
         .split(';')
-        .map(|s| if s.is_empty() { 0 } else { s.parse::<u16>().unwrap_or(0) })
+        .map(|s| {
+            if s.is_empty() {
+                0
+            } else {
+                s.parse::<u16>().unwrap_or(0)
+            }
+        })
         .collect();
 
     let mut i = 0;
@@ -266,10 +275,7 @@ mod tests {
 
     #[test]
     fn parses_256_and_rgb_colors() {
-        let spans = parse_ansi_line(
-            "\x1b[38;5;196mA\x1b[38;2;10;20;30mB",
-            Style::default(),
-        );
+        let spans = parse_ansi_line("\x1b[38;5;196mA\x1b[38;2;10;20;30mB", Style::default());
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].style.fg, Some(Color::Indexed(196)));
         assert_eq!(spans[1].style.fg, Some(Color::Rgb(10, 20, 30)));

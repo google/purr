@@ -704,7 +704,8 @@ mod tests {
             "04-19 10:00:00.000  4242  4243 E AndroidRuntime: java.lang.NullPointerException"
                 .into(),
         );
-        let cont = LogEntry::continuation_from(2, &parent, "\tat com.example.Main.run(Main.kt:12)".into());
+        let cont =
+            LogEntry::continuation_from(2, &parent, "\tat com.example.Main.run(Main.kt:12)".into());
         assert!(cont.is_continuation);
         assert_eq!(cont.level, LogLevel::Error);
         assert_eq!(cont.tag, "AndroidRuntime");

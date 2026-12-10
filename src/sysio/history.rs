@@ -149,7 +149,8 @@ impl QueryHistory {
                         let perms = std::fs::Permissions::from_mode(0o600);
                         if let Err(err) = std::fs::set_permissions(&tmp_path, perms) {
                             let _ = std::fs::remove_file(&tmp_path);
-                            return Err(err).context("failed to set 0600 permissions on history file");
+                            return Err(err)
+                                .context("failed to set 0600 permissions on history file");
                         }
                     }
 

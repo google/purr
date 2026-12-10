@@ -37,9 +37,7 @@ pub use mock::MockAdbClient;
 pub use parser::{
     parse_devices_output, parse_logcat_line, parse_logcat_lines, strip_ansi, LogcatLineParser,
 };
-pub use sanitize::{
-    sanitize_filename_component, validate_logcat_timestamp, validate_package_name,
-};
+pub use sanitize::{sanitize_filename_component, validate_logcat_timestamp, validate_package_name};
 
 /// Object-safe boxed future alias used by [`AdbClient`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
