@@ -69,24 +69,31 @@ pub fn sanitize_filename_component(input: &str) -> String {
     }
 }
 
-/// Validates that a logcat timestamp strictly matches `MM-DD HH:MM:SS.mmm` or
-/// `YYYY-MM-DD HH:MM:SS.mmm` so it can never be abused for flag or shell injection
+/// Validates that a logcat timestamp strictly matches `MM-DD HH:MM:SS.fff[...]` or
+/// `YYYY-MM-DD HH:MM:SS.fff[...]` (with 3 to 9 fractional digits for `-v threadtime`,
+/// `-v usec`, and `-v nsec`) so it can never be abused for flag or shell injection
 /// when passed to `adb logcat -T`.
 pub fn validate_logcat_timestamp(ts: &str) -> bool {
     if !ts.is_ascii() {
         return false;
     }
     let b = ts.as_bytes();
-    match b.len() {
-        18 => validate_mmdd_time(b),
-        23 => b[0..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' && validate_mmdd_time(&b[5..]),
-        _ => false,
+    if (18..=24).contains(&b.len()) && validate_mmdd_time(b) {
+        return true;
     }
+    if (23..=29).contains(&b.len())
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && validate_mmdd_time(&b[5..])
+    {
+        return true;
+    }
+    false
 }
 
-/// Validates an 18-byte ASCII slice against `MM-DD HH:MM:SS.mmm`.
+/// Validates an ASCII slice against `MM-DD HH:MM:SS.fff[...]` (3..=9 fractional digits).
 fn validate_mmdd_time(b: &[u8]) -> bool {
-    if b.len() != 18 {
+    if !(18..=24).contains(&b.len()) {
         return false;
     }
     if b[2] != b'-' || b[5] != b' ' || b[8] != b':' || b[11] != b':' || b[14] != b'.' {
@@ -107,7 +114,8 @@ fn validate_mmdd_time(b: &[u8]) -> bool {
     let Some(second) = parse_two_digits(&b[12..14]) else {
         return false;
     };
-    if !b[15..18].iter().all(u8::is_ascii_digit) {
+    let frac = &b[15..];
+    if !(3..=9).contains(&frac.len()) || !frac.iter().all(u8::is_ascii_digit) {
         return false;
     }
 
@@ -209,8 +217,12 @@ mod tests {
     #[test]
     fn validate_timestamp_valid_and_invalid() {
         assert!(validate_logcat_timestamp("01-15 12:34:56.789"));
+        assert!(validate_logcat_timestamp("01-15 12:34:56.789123"));
+        assert!(validate_logcat_timestamp("01-15 12:34:56.789123456"));
         assert!(validate_logcat_timestamp("12-31 23:59:59.000"));
         assert!(validate_logcat_timestamp("2026-01-15 12:34:56.789"));
+        assert!(validate_logcat_timestamp("2026-01-15 12:34:56.789123"));
+        assert!(validate_logcat_timestamp("2026-01-15 12:34:56.789123456"));
         assert!(validate_logcat_timestamp("1999-07-04 00:00:00.999"));
 
         // Out-of-range fields
@@ -228,7 +240,8 @@ mod tests {
         assert!(!validate_logcat_timestamp("01-15 12:34:56.789; rm -rf /"));
         assert!(!validate_logcat_timestamp("01-15 12:34:56.789\n"));
         assert!(!validate_logcat_timestamp("01-15 12:34:56.78"));
-        assert!(!validate_logcat_timestamp("01-15 12:34:56.7890"));
+        assert!(!validate_logcat_timestamp("01-15 12:34:56.1234567890"));
+        assert!(!validate_logcat_timestamp("2026-01-15 12:34:56.1234567890"));
         assert!(!validate_logcat_timestamp("01-15T12:34:56.789"));
         assert!(!validate_logcat_timestamp("2026-01-15 12:34:56.789 $(id)"));
     }

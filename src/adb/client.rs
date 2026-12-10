@@ -31,14 +31,17 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use crate::adb::parser::{
-    parse_devices_output, parse_gms_version, parse_pidof_output, LogcatLineParser,
+    parse_devices_output, parse_gms_version, parse_pidof_output, sanitize_control_chars,
+    LogcatLineParser,
 };
 use crate::adb::sanitize::{
     sanitize_filename_component, validate_extra_logcat_args, validate_logcat_timestamp,
     validate_package_name,
 };
 use crate::adb::{AdbClient, BoxFuture, LogcatStreamConfig, LogcatStreamEvent, LogcatStreamHandle};
-use crate::model::{AdbCommandResult, ConnectionState, DeviceInfo, DeviceState, LogEntry};
+use crate::model::{
+    parse_timestamp_ms, AdbCommandResult, ConnectionState, DeviceInfo, DeviceState, LogEntry,
+};
 
 /// Bounded channel capacity for logcat stream batches.
 const STREAM_CHANNEL_CAPACITY: usize = 256;
@@ -50,6 +53,10 @@ const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 const BASE_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 /// Upper bound on exponential reconnect backoff.
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+/// Maximum bytes of stderr tail retained by the concurrent logcat stderr drainer.
+const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
+/// Grace period before declaring an idle stream (with no `waiting for device` on stderr) connected.
+const IDLE_CONNECTED_GRACE: Duration = Duration::from_millis(250);
 
 /// Production [`AdbClient`] invoking the real `adb` binary via `tokio::process::Command`.
 #[derive(Debug, Clone)]
@@ -97,7 +104,8 @@ impl RealAdbClient {
             );
         }
 
-        let val = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let raw_val = String::from_utf8_lossy(&output.stdout);
+        let val = sanitize_control_chars(raw_val.trim(), false);
         if val.is_empty() {
             Ok(None)
         } else {
@@ -329,7 +337,6 @@ impl AdbClient for RealAdbClient {
             let safe_model = sanitize_filename_component(&raw_model);
             let safe_serial = sanitize_filename_component(serial);
             let ts = Local::now().format("%Y%m%d_%H%M%S");
-            let filename = format!("bugreport_{safe_model}_{safe_serial}_{ts}.zip");
 
             tokio::fs::create_dir_all(output_dir)
                 .await
@@ -340,20 +347,45 @@ impl AdbClient for RealAdbClient {
                     )
                 })?;
 
-            let target_path = output_dir.join(filename);
-            let output = self
-                .device_command(serial)
+            // Collision-safe filename selection so concurrent/same-second captures never clobber.
+            let base_stem = format!("bugreport_{safe_model}_{safe_serial}_{ts}");
+            let mut target_path = output_dir.join(format!("{base_stem}.zip"));
+            let mut suffix = 1u32;
+            while tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+                target_path = output_dir.join(format!("{base_stem}_{suffix}.zip"));
+                suffix = suffix.saturating_add(1);
+            }
+
+            // Intentionally omit `kill_on_drop(true)` so quitting purr does not SIGKILL an
+            // in-flight `adb bugreport` capture.
+            let mut cmd = Command::new(&self.adb_path);
+            cmd.stdin(Stdio::null())
+                .arg("-s")
+                .arg(serial)
                 .arg("bugreport")
-                .arg(&target_path)
+                .arg(&target_path);
+
+            let output = cmd
                 .output()
                 .await
                 .with_context(|| format!("failed to execute adb bugreport on {serial}"))?;
 
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
                 bail!(
-                    "adb bugreport failed (exit {:?}): {stderr}",
-                    output.status.code()
+                    "adb bugreport failed (exit {:?}): {}",
+                    output.status.code(),
+                    combine_stdout_stderr(&stdout, &stderr)
+                );
+            }
+
+            if !tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+                bail!(
+                    "adb bugreport exited 0 but output file was not created at {}: {}",
+                    target_path.display(),
+                    combine_stdout_stderr(&stdout, &stderr)
                 );
             }
 
@@ -425,11 +457,21 @@ impl AdbClient for RealAdbClient {
     }
 }
 
+fn combine_stdout_stderr(stdout: &str, stderr: &str) -> String {
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => "no output".to_owned(),
+        (false, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (false, false) => format!("stderr: {stderr}; stdout: {stdout}"),
+    }
+}
+
 /// Tracks raw lines emitted at the most recent valid logcat timestamp so reconnecting with
 /// inclusive `adb logcat -T <last_ts>` never replays already-emitted boundary lines.
 #[derive(Debug, Default)]
 struct BoundaryDeduper {
     last_valid_ts: Option<String>,
+    last_valid_ts_ms: Option<i64>,
     /// Multiset of raw lines emitted at `last_valid_ts` (counts handle identical lines in the same ms).
     emitted_at_last_ts: HashMap<String, usize>,
     /// Remaining boundary duplicates to suppress on the current reconnected stream.
@@ -438,8 +480,10 @@ struct BoundaryDeduper {
 
 impl BoundaryDeduper {
     fn new(initial_ts: Option<String>) -> Self {
+        let initial_ms = initial_ts.as_deref().and_then(parse_timestamp_ms);
         Self {
             last_valid_ts: initial_ts,
+            last_valid_ts_ms: initial_ms,
             emitted_at_last_ts: HashMap::new(),
             pending_skip: HashMap::new(),
         }
@@ -460,7 +504,8 @@ impl BoundaryDeduper {
     }
 
     /// Returns `true` if `entry` is a replayed boundary duplicate that should be skipped.
-    /// Otherwise records `entry` as emitted and returns `false`.
+    /// Otherwise records `entry` as emitted (advancing `last_valid_ts` monotonically) and
+    /// returns `false`.
     fn should_skip_and_record(&mut self, entry: &LogEntry) -> bool {
         if !self.pending_skip.is_empty() {
             if entry.timestamp.as_deref() == self.last_valid_ts.as_deref() {
@@ -479,19 +524,72 @@ impl BoundaryDeduper {
 
         if let Some(ref ts) = entry.timestamp {
             if validate_logcat_timestamp(ts) {
-                if self.last_valid_ts.as_deref() != Some(ts.as_str()) {
-                    self.last_valid_ts = Some(ts.clone());
-                    self.emitted_at_last_ts.clear();
+                let new_ms = entry.timestamp_ms.or_else(|| parse_timestamp_ms(ts));
+                // Advance `last_valid_ts` monotonically (`>=`) so out-of-order older logcat
+                // ring buffers (e.g. crash/events interleaved with main) never regress `-T`.
+                let is_older = match (self.last_valid_ts_ms, new_ms) {
+                    (Some(prev), Some(curr)) => curr < prev,
+                    _ => false,
+                };
+                if !is_older {
+                    if self.last_valid_ts.as_deref() != Some(ts.as_str()) {
+                        self.last_valid_ts = Some(ts.clone());
+                        self.last_valid_ts_ms = new_ms;
+                        self.emitted_at_last_ts.clear();
+                    }
+                    *self
+                        .emitted_at_last_ts
+                        .entry(entry.raw.clone())
+                        .or_insert(0) += 1;
                 }
-                *self
-                    .emitted_at_last_ts
-                    .entry(entry.raw.clone())
-                    .or_insert(0) += 1;
             }
         }
 
         false
     }
+}
+
+/// Continuously drains child `stderr` into a bounded tail buffer (`MAX_STDERR_TAIL_BYTES`)
+/// so verbose stderr output can never fill the OS pipe buffer and deadlock `stdout`.
+/// Signals `waiting_tx` whenever `- waiting for device -` is observed on stderr.
+async fn drain_stderr_pipe(
+    mut stderr: tokio::process::ChildStderr,
+    waiting_tx: watch::Sender<bool>,
+) -> String {
+    let mut tail: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                let text_chunk = String::from_utf8_lossy(slice);
+                if text_chunk
+                    .to_ascii_lowercase()
+                    .contains("waiting for device")
+                {
+                    let _ = waiting_tx.send(true);
+                }
+
+                if slice.len() >= MAX_STDERR_TAIL_BYTES {
+                    tail.clear();
+                    tail.extend_from_slice(&slice[slice.len() - MAX_STDERR_TAIL_BYTES..]);
+                } else {
+                    let overflow = tail
+                        .len()
+                        .saturating_add(slice.len())
+                        .saturating_sub(MAX_STDERR_TAIL_BYTES);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                    }
+                    tail.extend_from_slice(slice);
+                }
+            }
+        }
+    }
+
+    String::from_utf8_lossy(&tail).trim().to_owned()
 }
 
 async fn run_logcat_stream_loop(
@@ -557,19 +655,11 @@ async fn run_logcat_stream_loop(
             let _ = child.wait().await;
             break;
         };
-        let mut stderr_pipe = child.stderr.take();
-
-        if tx
-            .send(LogcatStreamEvent::State(ConnectionState::Connected(
-                config.serial.clone(),
-            )))
-            .await
-            .is_err()
-        {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            break;
-        }
+        let (waiting_tx, mut waiting_rx) = watch::channel(false);
+        let mut stderr_task = child
+            .stderr
+            .take()
+            .map(|err_pipe| tokio::spawn(drain_stderr_pipe(err_pipe, waiting_tx)));
 
         parser.reset();
         if attempt > 0 {
@@ -584,7 +674,11 @@ async fn run_logcat_stream_loop(
 
         let mut cancelled = false;
         let mut receiver_closed = false;
-        let mut received_any_line = false;
+        let mut connected_emitted = false;
+        let mut saw_waiting_for_device = false;
+        let mut received_real_line = false;
+        let connect_grace = sleep(IDLE_CONNECTED_GRACE);
+        tokio::pin!(connect_grace);
 
         loop {
             tokio::select! {
@@ -595,6 +689,39 @@ async fn run_logcat_stream_loop(
                         break;
                     }
                 }
+                Ok(()) = waiting_rx.changed(), if !saw_waiting_for_device => {
+                    if *waiting_rx.borrow() {
+                        saw_waiting_for_device = true;
+                        if !connected_emitted {
+                            let state = if attempt == 0 {
+                                ConnectionState::Connecting
+                            } else {
+                                ConnectionState::Reconnecting {
+                                    serial: config.serial.clone(),
+                                    attempt,
+                                    last_error: Some("waiting for device".to_owned()),
+                                }
+                            };
+                            if tx.send(LogcatStreamEvent::State(state)).await.is_err() {
+                                receiver_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                () = &mut connect_grace, if !connected_emitted && !saw_waiting_for_device => {
+                    connected_emitted = true;
+                    if tx
+                        .send(LogcatStreamEvent::State(ConnectionState::Connected(
+                            config.serial.clone(),
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        receiver_closed = true;
+                        break;
+                    }
+                }
                 read_res = reader.read_until(b'\n', &mut raw_buf) => {
                     match read_res {
                         Ok(0) => {
@@ -602,9 +729,18 @@ async fn run_logcat_stream_loop(
                             break;
                         }
                         Ok(_) => {
-                            if !received_any_line {
-                                received_any_line = true;
-                                attempt = 0;
+                            if !connected_emitted {
+                                connected_emitted = true;
+                                if tx
+                                    .send(LogcatStreamEvent::State(ConnectionState::Connected(
+                                        config.serial.clone(),
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    receiver_closed = true;
+                                    break;
+                                }
                             }
                             while matches!(raw_buf.last(), Some(b'\n' | b'\r')) {
                                 raw_buf.pop();
@@ -615,6 +751,15 @@ async fn run_logcat_stream_loop(
 
                             if deduper.should_skip_and_record(&entry) {
                                 continue;
+                            }
+
+                            // Only reset backoff attempt counter after a real non-banner,
+                            // non-skipped line so rapid crash loops still back off.
+                            let is_banner = entry.timestamp.is_none()
+                                && entry.raw.starts_with("--------- ");
+                            if !received_real_line && !is_banner {
+                                received_real_line = true;
+                                attempt = 0;
                             }
 
                             next_id = next_id.saturating_add(1);
@@ -664,17 +809,42 @@ async fn run_logcat_stream_loop(
 
         if cancelled || receiver_closed {
             let _ = child.kill().await;
+            if let Some(handle) = stderr_task.take() {
+                handle.abort();
+            }
             let _ = child.wait().await;
             break;
         }
 
-        // Collect child exit status and stderr for diagnostics before reconnecting.
-        let mut stderr_bytes = Vec::new();
-        if let Some(ref mut err_pipe) = stderr_pipe {
-            let _ = err_pipe.take(4096).read_to_end(&mut stderr_bytes).await;
-        }
-        let status = child.wait().await.ok();
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        // Collect child exit status and drained stderr while remaining responsive to cancel_rx.
+        let status = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    if let Some(handle) = stderr_task.take() {
+                        handle.abort();
+                    }
+                    let _ = child.wait().await;
+                    break;
+                }
+                child.wait().await.ok()
+            }
+            res = child.wait() => res.ok(),
+        };
+
+        let stderr_text = if let Some(handle) = stderr_task.take() {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed(), if *cancel_rx.borrow() => {
+                    break;
+                }
+                res = handle => res.unwrap_or_default(),
+            }
+        } else {
+            String::new()
+        };
+
         let last_error = if !stderr_text.is_empty() {
             Some(stderr_text)
         } else {
@@ -1040,5 +1210,124 @@ exit 1
         })
         .await;
         assert!(closed.is_ok(), "stream did not close promptly after stop()");
+    }
+
+    #[test]
+    fn boundary_deduper_monotonic_timestamp_never_regresses() {
+        let mut parser = LogcatLineParser::new();
+        let mut deduper = BoundaryDeduper::new(None);
+
+        let newer = parser.parse_line("01-15 12:35:00.000  100  200 I Tag: newer", 1);
+        let older = parser.parse_line("01-15 12:34:00.000  100  200 I Tag: older buffer", 2);
+        assert!(!deduper.should_skip_and_record(&newer));
+        assert!(!deduper.should_skip_and_record(&older));
+        assert_eq!(deduper.last_valid_ts(), Some("01-15 12:35:00.000"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn logcat_stream_drains_large_stderr_without_deadlock_and_respects_waiting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_adb = dir.path().join("fake-adb-stderr");
+
+        // Emit >200 KiB on stderr (exceeding typical 64 KiB OS pipe buffer) BEFORE writing stdout.
+        // Without concurrent stderr draining this would deadlock forever.
+        let script = r#"#!/bin/sh
+if [ "$1" = "-s" ] && [ "$3" = "logcat" ]; then
+    echo "- waiting for device -" >&2
+    i=0
+    while [ "$i" -lt 4000 ]; do
+        echo "012345678901234567890123456789012345678901234567890123456789" >&2
+        i=$((i + 1))
+    done
+    echo "01-15 12:34:56.789  100  200 I AfterStderr: alive"
+    sleep 30
+fi
+exit 0
+"#;
+        std::fs::write(&fake_adb, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_adb).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_adb, perms).unwrap();
+
+        let client = RealAdbClient::new(&fake_adb);
+        let mut handle = client
+            .spawn_logcat_stream(LogcatStreamConfig {
+                serial: "SER999".into(),
+                extra_args: vec![],
+                since_timestamp: None,
+            })
+            .unwrap();
+
+        let mut saw_connected = false;
+        let mut saw_line = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !saw_line {
+            let ev = tokio::time::timeout(Duration::from_secs(3), handle.rx.recv())
+                .await
+                .expect("deadlock or timeout draining large stderr")
+                .expect("stream closed unexpectedly");
+            match ev {
+                LogcatStreamEvent::State(ConnectionState::Connected(s)) => {
+                    assert_eq!(s, "SER999");
+                    saw_connected = true;
+                }
+                LogcatStreamEvent::Batch(entries) => {
+                    if entries.iter().any(|e| e.tag == "AfterStderr") {
+                        saw_line = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_connected, "expected Connected once stdout arrived");
+        assert!(saw_line, "expected AfterStderr line after >200 KiB stderr");
+        handle.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_bugreport_collision_safe_and_verifies_output_exists() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_adb = dir.path().join("fake-adb-br");
+        let script = r#"#!/bin/sh
+if [ "$3" = "shell" ] && [ "$4" = "getprop" ]; then
+    echo "Pixel 9"
+    exit 0
+fi
+if [ "$3" = "bugreport" ]; then
+    if [ "$2" = "MISSING_FILE" ]; then
+        echo "wrote nothing"
+        exit 0
+    fi
+    echo "zip-bytes" > "$4"
+    exit 0
+fi
+exit 1
+"#;
+        std::fs::write(&fake_adb, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_adb).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_adb, perms).unwrap();
+
+        let client = RealAdbClient::new(&fake_adb);
+        let out_dir = dir.path().join("br");
+
+        let p1 = client.capture_bugreport("SER1", &out_dir).await.unwrap();
+        let p2 = client.capture_bugreport("SER1", &out_dir).await.unwrap();
+        assert!(p1.exists());
+        assert!(p2.exists());
+        assert_ne!(p1, p2, "same-second bugreport captures must not collide");
+
+        let missing = client.capture_bugreport("MISSING_FILE", &out_dir).await;
+        assert!(
+            missing.is_err(),
+            "bugreport exiting 0 without creating target file must error"
+        );
     }
 }

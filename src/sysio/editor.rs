@@ -15,11 +15,15 @@
 //! Safe external editor launch without shell `eval` or `sh -c`.
 
 use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
@@ -27,9 +31,15 @@ use crate::config::EditorSpec;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// RAII guard for a privately-created (`0600` on Unix) temporary file that is removed on drop.
+/// If a non-terminal GUI editor (e.g. `code`, `subl`, `gvim` without `--wait`) exits faster than
+/// this threshold, keep the temporary file so the forked GUI process does not race with unlink.
+const FAST_GUI_EXIT_THRESHOLD: Duration = Duration::from_millis(150);
+
+/// RAII guard for a privately-created (`0600` on Unix) temporary file that is removed on drop
+/// unless [`SecureTempFile::keep`] is called.
 struct SecureTempFile {
     path: PathBuf,
+    remove_on_drop: bool,
 }
 
 impl SecureTempFile {
@@ -65,7 +75,10 @@ impl SecureTempFile {
                     }
                     // Drop file handle before launching editor so editors on all OSes can open it.
                     drop(file);
-                    return Ok(Self { path });
+                    return Ok(Self {
+                        path,
+                        remove_on_drop: true,
+                    });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => {
@@ -84,11 +97,17 @@ impl SecureTempFile {
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn keep(&mut self) {
+        self.remove_on_drop = false;
+    }
 }
 
 impl Drop for SecureTempFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -114,6 +133,11 @@ pub fn open_in_editor(lines: &[String], editor: &EditorSpec) -> Result<()> {
 
 /// Writes `lines` to a secure temporary file and opens it in `editor`, optionally jumping to
 /// 1-based `initial_line` when `editor` is `vim`, `nvim`, `vi`, `nano`, or `less`.
+///
+/// On Unix, if process `stdin` is not a TTY (e.g. `purr` was launched via piped `stdin`),
+/// `/dev/tty` is reopened for the editor's `stdin` so interactive terminal editors still work.
+/// If a non-terminal GUI editor exits in under 150ms (e.g. `code` or `subl` without `--wait`),
+/// the `0600` temp file is retained to avoid racing with the background GUI process.
 pub fn open_in_editor_at_line(
     lines: &[String],
     editor: &EditorSpec,
@@ -129,7 +153,7 @@ pub fn open_in_editor_at_line(
         content.push('\n');
     }
 
-    let temp_file = SecureTempFile::create("purr-edit-", ".log", &content)?;
+    let mut temp_file = SecureTempFile::create("purr-edit-", ".log", &content)?;
 
     let mut cmd = Command::new(&editor.program);
     cmd.args(&editor.args);
@@ -140,6 +164,16 @@ pub fn open_in_editor_at_line(
     }
     cmd.arg(temp_file.path());
 
+    // When `purr` was launched via piped stdin (`adb logcat | purr`), stdin is a pipe rather than
+    // a terminal; reopen `/dev/tty` so interactive editors (`vim`/`nano`/`less`) still receive keys.
+    #[cfg(unix)]
+    if !std::io::stdin().is_terminal() {
+        if let Ok(tty) = OpenOptions::new().read(true).open("/dev/tty") {
+            cmd.stdin(Stdio::from(tty));
+        }
+    }
+
+    let started = Instant::now();
     let status = cmd
         .status()
         .with_context(|| format!("failed to launch editor '{}'", editor.program))?;
@@ -147,6 +181,13 @@ pub fn open_in_editor_at_line(
     if !status.success() {
         bail!("editor '{}' exited with status {status}", editor.program);
     }
+
+    // Non-blocking GUI editors (e.g. `code`, `subl`, `gvim` without `--wait`) fork and return
+    // immediately; keep the 0600 temp file so the GUI process can still read it.
+    if started.elapsed() < FAST_GUI_EXIT_THRESHOLD && !supports_plus_line_arg(&editor.program) {
+        temp_file.keep();
+    }
+
     Ok(())
 }
 
@@ -167,21 +208,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn open_in_editor_writes_temp_file_safely_without_shell_injection() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let copied_path = dir.path().join("editor_seen.log");
         let pwn_path = dir.path().join("pwned");
 
-        // Use `cp <dst>`? No, `cp` takes src then dst, so use a tiny shell-free wrapper script
-        // or `cp -t <dir>`? Better: write an executable script in tempdir that records args & file.
         let script = dir.path().join("fake_editor.sh");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\ncp \"$1\" \"{}\"\n", copied_path.display()),
+            format!("cp \"$1\" \"{}\"\n", copied_path.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let lines = vec![
             format!("safe line; touch {}", pwn_path.display()),
@@ -192,9 +228,11 @@ mod tests {
             ),
         ];
 
+        // Invoke via `/bin/sh <script>` (no `-c`) so parallel Linux `cargo test` runs never hit
+        // `ETXTBSY` when executing a freshly written temp script.
         let spec = EditorSpec {
-            program: script.to_string_lossy().into_owned(),
-            args: Vec::new(),
+            program: "/bin/sh".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
         };
         open_in_editor(&lines, &spec).unwrap();
 

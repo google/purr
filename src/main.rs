@@ -26,6 +26,9 @@ use purr::adb::{AdbClient, RealAdbClient};
 use purr::cli::{format_version_short, format_version_verbose, CliArgs};
 use purr::config::AppConfig;
 
+/// Exit code used when `adb` cannot be executed in live mode (matching purr v2).
+const EXIT_ADB_UNAVAILABLE: i32 = 52;
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -39,7 +42,7 @@ fn install_panic_hook() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = CliArgs::parse();
+    let cli = CliArgs::parse().normalized();
 
     if cli.version {
         println!("{}", format_version_short());
@@ -57,18 +60,38 @@ async fn main() -> Result<()> {
     }
 
     if let Some(ref path) = cli.file {
-        if !path.exists() && path.to_str().is_some_and(|s| s.starts_with('-')) {
-            anyhow::bail!(
-                "failed to open log file {}: No such file or directory\nnote: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used",
-                path.display()
+        if !cli.is_explicit_stdin_file() && !path.exists() {
+            if path.to_str().is_some_and(|s| s.starts_with('-')) {
+                anyhow::bail!(
+                    "failed to open log file {}: No such file or directory\nnote: in purr v3, -f/--file opens a log file (.log/.gz/.zip); fzf is no longer used",
+                    path.display()
+                );
+            } else {
+                anyhow::bail!(
+                    "failed to open log file {}: No such file or directory",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let adb_client = RealAdbClient::new(&cli.adb_path);
+
+    // In live ADB mode (not `-f` file and not stdin), fail fast if `adb` cannot be executed.
+    if cli.file.is_none() && !cli.is_stdin_mode() {
+        if let Err(err) = adb_client.version().await {
+            eprintln!(
+                "Error: failed to execute adb at '{}': {err}\nInstall Android Platform Tools or pass -A/--adb-path <path>.",
+                cli.adb_path.display()
             );
+            std::process::exit(EXIT_ADB_UNAVAILABLE);
         }
     }
 
     install_panic_hook();
 
     let config = AppConfig::from_env_and_cli(&cli);
-    let adb: Arc<dyn AdbClient> = Arc::new(RealAdbClient::new(&cli.adb_path));
+    let adb: Arc<dyn AdbClient> = Arc::new(adb_client);
 
     purr::ui::run_app(cli, config, adb).await
 }

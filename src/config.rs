@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
-use crate::cli::{CliArgs, DEFAULT_MAX_LINES};
+use crate::cli::{split_args_no_shell, CliArgs, DEFAULT_MAX_LINES};
 use crate::model::{ExportFormat, FilterPreset, ThemeName};
 
 /// Parsed editor command (executable + fixed arguments) resolved without shell `eval`.
@@ -28,12 +28,16 @@ pub struct EditorSpec {
 }
 
 impl EditorSpec {
-    /// Parses an editor string such as `"code --wait"` or `"/usr/bin/vim"` into program + args
-    /// without invoking any shell. Returns `None` if the input is empty or whitespace-only.
+    /// Parses an editor string such as `"code --wait"`, `'vim -c "set nowrap"'`, or
+    /// `'"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --wait'`
+    /// into program + args without invoking any shell. Returns `None` if empty.
     pub fn parse_no_shell(raw: &str) -> Option<Self> {
-        let mut parts = raw.split_whitespace();
-        let program = parts.next()?.to_owned();
-        let args = parts.map(str::to_owned).collect();
+        let mut parts = split_args_no_shell(raw).into_iter();
+        let program = parts.next()?;
+        if program.is_empty() {
+            return None;
+        }
+        let args = parts.collect();
         Some(Self { program, args })
     }
 }
@@ -112,12 +116,11 @@ impl AppConfig {
     pub fn from_config_file_and_cli(config_path: &Path, cli: &CliArgs) -> Self {
         let (file_cfg, config_warning) = load_file_config(config_path);
 
-        let max_lines = if cli.max_lines != DEFAULT_MAX_LINES {
-            cli.max_lines
-        } else {
-            file_cfg.max_lines.unwrap_or(cli.max_lines)
-        }
-        .max(1);
+        let max_lines = cli
+            .max_lines
+            .or(file_cfg.max_lines)
+            .unwrap_or(DEFAULT_MAX_LINES)
+            .max(1);
 
         let presets = merge_presets(default_presets(), file_cfg.presets);
 
@@ -227,7 +230,8 @@ pub fn load_file_config(path: &Path) -> (FileConfig, Option<String>) {
 /// Resolves the path to `purr`'s TOML config file.
 ///
 /// Honors `$PURR_CONFIG`, then `$XDG_CONFIG_HOME/purr/config.toml` / `$HOME/.config/purr/config.toml`,
-/// falling back to `ProjectDirs::from("com", "google", "purr")`.
+/// falling back to `ProjectDirs::from("com", "google", "purr")` or a dedicated `purr_state`
+/// subdirectory inside `temp_dir()` (never `temp_dir()` directly).
 pub fn resolve_config_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("PURR_CONFIG") {
         let trimmed = explicit.trim();
@@ -242,34 +246,50 @@ pub fn resolve_config_path() -> PathBuf {
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("purr")
-            .join("config.toml");
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".config")
+                .join("purr")
+                .join("config.toml");
+        }
     }
     if let Some(proj) = ProjectDirs::from("com", "google", "purr") {
         return proj.config_dir().join("config.toml");
     }
-    std::env::temp_dir().join("purr_config.toml")
+    std::env::temp_dir().join("purr_state").join("config.toml")
 }
 
 /// Resolves the XDG-compliant path for `purr` query history.
 ///
-/// Prefers `ProjectDirs::from("com", "google", "purr")` state/data directory, falling back to
-/// `$HOME/.local/share/purr/history.txt` or `<temp_dir>/purr_history.txt`.
+/// Honors explicit `$XDG_STATE_HOME` / `$XDG_DATA_HOME` across all Unix platforms (including
+/// macOS), then `ProjectDirs::from("com", "google", "purr")`, then `$HOME/.local/share/purr`,
+/// falling back to `<temp_dir>/purr_state/history.txt` (never `<temp_dir>/` directly so
+/// `chmod 0700` never touches `/tmp`).
 pub fn resolve_history_path() -> PathBuf {
+    for var in ["XDG_STATE_HOME", "XDG_DATA_HOME"] {
+        if let Ok(xdg) = std::env::var(var) {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("purr").join("history.txt");
+            }
+        }
+    }
     if let Some(proj) = ProjectDirs::from("com", "google", "purr") {
         let base = proj.state_dir().unwrap_or_else(|| proj.data_local_dir());
         return base.join("history.txt");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("purr")
-            .join("history.txt");
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("share")
+                .join("purr")
+                .join("history.txt");
+        }
     }
-    std::env::temp_dir().join("purr_history.txt")
+    std::env::temp_dir().join("purr_state").join("history.txt")
 }
 
 /// Resolves the text editor without using shell `eval`.
@@ -289,23 +309,31 @@ pub fn resolve_editor() -> EditorSpec {
     }
 }
 
+/// Parses a `$COPY_PROGRAM` / `$PURR_CLIPBOARD` value into a [`ClipboardMode`] without shell `eval`.
+pub fn parse_clipboard_program(val: &str) -> Option<ClipboardMode> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("osc52") || trimmed.eq_ignore_ascii_case("osc52_copy") {
+        return Some(ClipboardMode::Osc52Only);
+    }
+    EditorSpec::parse_no_shell(trimmed).map(|spec| ClipboardMode::External {
+        program: spec.program,
+        args: spec.args,
+    })
+}
+
 /// Resolves clipboard mode from `$PURR_CLIPBOARD` / `$COPY_PROGRAM` without shell `eval`.
 pub fn resolve_clipboard_mode() -> ClipboardMode {
     if let Ok(val) = std::env::var("PURR_CLIPBOARD") {
-        if val.eq_ignore_ascii_case("osc52") {
+        if val.eq_ignore_ascii_case("osc52") || val.eq_ignore_ascii_case("osc52_copy") {
             return ClipboardMode::Osc52Only;
         }
     }
     if let Ok(val) = std::env::var("COPY_PROGRAM") {
-        let trimmed = val.trim();
-        if trimmed.eq_ignore_ascii_case("osc52") {
-            return ClipboardMode::Osc52Only;
-        }
-        if let Some(spec) = EditorSpec::parse_no_shell(trimmed) {
-            return ClipboardMode::External {
-                program: spec.program,
-                args: spec.args,
-            };
+        if let Some(mode) = parse_clipboard_program(&val) {
+            return mode;
         }
     }
     ClipboardMode::Auto
@@ -318,11 +346,40 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn editor_spec_splits_without_shell() {
+    fn editor_spec_splits_quote_aware_without_shell() {
         let spec = EditorSpec::parse_no_shell("code --wait -n").unwrap();
         assert_eq!(spec.program, "code");
         assert_eq!(spec.args, vec!["--wait", "-n"]);
+
+        let quoted = EditorSpec::parse_no_shell(r#"vim -c "set nowrap" -c 'set nu'"#).unwrap();
+        assert_eq!(quoted.program, "vim");
+        assert_eq!(quoted.args, vec!["-c", "set nowrap", "-c", "set nu"]);
+
+        let spaced_bin =
+            EditorSpec::parse_no_shell(r#""/Applications/My Editor/bin/ed" --wait"#).unwrap();
+        assert_eq!(spaced_bin.program, "/Applications/My Editor/bin/ed");
+        assert_eq!(spaced_bin.args, vec!["--wait"]);
+
         assert!(EditorSpec::parse_no_shell("   ").is_none());
+    }
+
+    #[test]
+    fn clipboard_mode_aliases_osc52_copy_and_parses_quotes() {
+        assert_eq!(
+            parse_clipboard_program("osc52"),
+            Some(ClipboardMode::Osc52Only)
+        );
+        assert_eq!(
+            parse_clipboard_program("osc52_copy"),
+            Some(ClipboardMode::Osc52Only)
+        );
+        assert_eq!(
+            parse_clipboard_program(r#"xclip -selection "clipboard""#),
+            Some(ClipboardMode::External {
+                program: "xclip".to_owned(),
+                args: vec!["-selection".to_owned(), "clipboard".to_owned()],
+            })
+        );
     }
 
     #[test]
@@ -332,6 +389,7 @@ mod tests {
             path.file_name().and_then(|n| n.to_str()),
             Some("history.txt")
         );
+        assert_ne!(path.parent(), Some(std::env::temp_dir().as_path()));
     }
 
     #[test]
@@ -374,6 +432,11 @@ query = "tag:OkHttp"
         assert_eq!(cfg.find_preset("crashes").unwrap().query, "tag:MyCrash");
         assert_eq!(cfg.find_preset("network").unwrap().query, "tag:OkHttp");
         assert!(cfg.find_preset("anr").is_some());
+
+        // Explicit --max-lines on CLI must override config.toml even when equal to DEFAULT_MAX_LINES.
+        let cli_override = CliArgs::parse_from(["purr", "--max-lines", "500000"]);
+        let cfg_override = AppConfig::from_config_file_and_cli(&cfg_path, &cli_override);
+        assert_eq!(cfg_override.max_lines, 500_000);
     }
 
     #[test]

@@ -24,8 +24,8 @@ use crate::cli::CliArgs;
 use crate::config::AppConfig;
 use crate::engine::{parse_query, FilterOptions, LogStore, MatchedEntry, ParsedQuery};
 use crate::model::{
-    ConnectionState, DeviceInfo, ExportFormat, FilterPreset, LogEntry, LogLevel, PreviewMode,
-    SortMode, StreamMode, TagStat, ThemeName, Toast,
+    strip_ansi_and_controls, ConnectionState, DeviceInfo, ExportFormat, FilterPreset, LogEntry,
+    LogLevel, PreviewMode, SortMode, StreamMode, TagStat, ThemeName, Toast,
 };
 
 /// Default toast visibility duration.
@@ -95,6 +95,7 @@ pub struct AppState {
     pub current_device: Option<DeviceInfo>,
     pub devices: Vec<DeviceInfo>,
     pub device_picker_index: usize,
+    pub device_picker_filter: String,
     pub is_offline: bool,
 
     // ADB Command Mode (F6)
@@ -103,18 +104,23 @@ pub struct AppState {
     pub adb_cmd_running: bool,
     pub adb_cmd_last: Option<String>,
     pub adb_cmd_store: LogStore,
+    pub adb_cmd_req_id: u64,
     pub prev_stream_mode: StreamMode,
 
     // Preview & Help scrolling
     pub last_preview_mode: PreviewMode,
     /// Explicit preview scroll line offset; `None` means auto-center on the target line.
     pub preview_scroll_offset: Option<usize>,
-    /// Actual scroll offset rendered in the most recent frame (used as baseline for Shift-Up/Down).
+    /// When true, next render resolves scroll to the exact bottom (`max_scroll`).
+    pub preview_jump_bottom: bool,
+    /// Actual scroll offset rendered in the most recent frame (baseline for Shift-Up/Down).
     pub last_preview_scroll: Cell<usize>,
+    /// Maximum scroll offset of the most recent preview render (clamps Shift-Down/PageDown).
+    pub last_preview_max_scroll: Cell<usize>,
     pub help_scroll: usize,
     pub context_radius: usize,
 
-    // Phase 2 power features: theme, wrap, relative time, mouse, presets, stats, export
+    // Power features: theme, wrap, relative time, mouse, presets, stats, export
     pub theme: ThemeName,
     pub line_wrap: bool,
     pub relative_time: bool,
@@ -133,10 +139,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cli: &CliArgs, config: &AppConfig) -> Self {
-        // Launch with full-width logs by default (`-i`/`--no-instructions` accepted for compat).
         let _ = cli.no_instructions;
         let preview_mode = PreviewMode::Hidden;
         let last_preview_mode = PreviewMode::CurrentStreamContext;
+        let is_offline = cli.file.is_some() || cli.is_stdin_mode();
 
         // When --package is specified, start with Some(vec![]) (0 matches) until pidof resolves,
         // never None (which would leak unrelated processes).
@@ -176,7 +182,7 @@ impl AppState {
             horizontal_scroll: 0,
             viewport_height: 20,
             last_log_area: Cell::new(Rect::default()),
-            last_log_viewport_height: Cell::new(20),
+            last_log_viewport_height: Cell::new(0),
             selected_ids: HashSet::new(),
             bookmarks: HashSet::new(),
 
@@ -185,22 +191,27 @@ impl AppState {
             package_name: cli.package.clone(),
             package_pids,
 
-            current_serial: cli.serial.clone(),
+            // Force current_serial = None in offline mode so Ctrl-W / F6 / Ctrl-\ never hit live ADB.
+            current_serial: if is_offline { None } else { cli.serial.clone() },
             current_device: None,
             devices: Vec::new(),
             device_picker_index: 0,
-            is_offline: cli.file.is_some(),
+            device_picker_filter: String::new(),
+            is_offline,
 
             adb_cmd_input: String::new(),
             adb_cmd_cursor: 0,
             adb_cmd_running: false,
             adb_cmd_last: None,
             adb_cmd_store: LogStore::new(50_000),
+            adb_cmd_req_id: 0,
             prev_stream_mode: StreamMode::Verbose,
 
             last_preview_mode,
             preview_scroll_offset: None,
+            preview_jump_bottom: false,
             last_preview_scroll: Cell::new(0),
+            last_preview_max_scroll: Cell::new(0),
             help_scroll: 0,
             context_radius: config.context_radius,
 
@@ -219,12 +230,10 @@ impl AppState {
             spinner_tick: 0,
         };
 
-        // Surface non-fatal config.toml warning if present
         if let Some(ref warn) = config.config_warning {
             state.set_toast(Toast::warning(warn.clone()), Duration::from_secs(6));
         }
 
-        // Apply --preset on startup if requested
         if let Some(ref preset_name) = cli.preset {
             if let Some(preset) = config.find_preset(preset_name).cloned() {
                 state.apply_preset(&preset);
@@ -246,6 +255,19 @@ impl AppState {
             rendered
         } else {
             self.viewport_height.max(1)
+        }
+    }
+
+    /// Prunes evicted entry IDs from `selected_ids` and `bookmarks`.
+    pub fn prune_evicted_ids(&mut self) {
+        if !self.selected_ids.is_empty() {
+            let store = &self.store;
+            self.selected_ids
+                .retain(|&id| store.get_by_id(id).is_some());
+        }
+        if !self.bookmarks.is_empty() {
+            let store = &self.store;
+            self.bookmarks.retain(|&id| store.get_by_id(id).is_some());
         }
     }
 
@@ -275,20 +297,17 @@ impl AppState {
 
     /// Builds `FilterOptions` from the current TUI state.
     pub fn filter_options(&self) -> FilterOptions {
+        let is_adb_cmd = self.stream_mode == StreamMode::AdbCommand;
         FilterOptions {
             stream_mode: self.stream_mode,
-            unique_mode: self.unique_mode,
+            unique_mode: if is_adb_cmd { false } else { self.unique_mode },
             sort_mode: self.sort_mode,
-            package_pids: if self.stream_mode == StreamMode::AdbCommand {
+            package_pids: if is_adb_cmd {
                 None
             } else {
                 self.package_pids.clone()
             },
-            trim_after_id: if self.stream_mode == StreamMode::AdbCommand {
-                None
-            } else {
-                self.trim_after_id
-            },
+            trim_after_id: if is_adb_cmd { None } else { self.trim_after_id },
         }
     }
 
@@ -303,6 +322,8 @@ impl AppState {
         if self.filtered.is_empty() {
             self.selected_index = 0;
             self.scroll_offset = 0;
+            self.preview_scroll_offset = None;
+            self.preview_jump_bottom = false;
             return;
         }
 
@@ -317,14 +338,18 @@ impl AppState {
                 self.selected_index = self.selected_index.min(self.filtered.len() - 1);
             }
         } else {
-            // Auto-follow newest entry at bottom when scroll lock is off.
             self.selected_index = self.filtered.len() - 1;
+        }
+
+        if self.selected_entry_id() != prev_selected_id {
+            self.preview_scroll_offset = None;
+            self.preview_jump_bottom = false;
         }
 
         self.adjust_scroll();
     }
 
-    /// Updates the query text, re-parses it, marks filter dirty, and arms the history debounce.
+    /// Updates the query text, re-parses it, marks filter dirty, and arms or clears history debounce.
     pub fn set_query(&mut self, query: String, record_history: bool) {
         self.query_cursor = query.chars().count();
         self.parsed_query = if query.is_empty() {
@@ -334,9 +359,11 @@ impl AppState {
         };
         self.query = query;
         self.filter_dirty = true;
+        self.preview_scroll_offset = None;
+        self.preview_jump_bottom = false;
         if record_history && !self.query.trim().is_empty() {
             self.query_dirty_since = Some(Instant::now());
-        } else if self.query.trim().is_empty() {
+        } else {
             self.query_dirty_since = None;
         }
     }
@@ -359,35 +386,32 @@ impl AppState {
             .or_else(|| self.active_store().get_by_id(matched.entry_id))
     }
 
-    /// Returns the raw lines of all multi-selected entries (in filtered order),
-    /// or the currently highlighted line if none are multi-selected.
+    /// Returns the ANSI-stripped raw lines of all multi-selected entries (including any currently
+    /// off-filter entries still in `active_store`, ordered chronologically by entry ID), or the
+    /// currently highlighted line if none are multi-selected.
     pub fn selected_lines_or_current(&self) -> Vec<String> {
         let store = self.active_store();
         if !self.selected_ids.is_empty() {
-            let mut lines = Vec::new();
-            for m in &self.filtered {
-                if self.selected_ids.contains(&m.entry_id) {
-                    if let Some(entry) = store
-                        .get_by_index(m.store_index)
-                        .or_else(|| store.get_by_id(m.entry_id))
-                    {
-                        lines.push(entry.raw.clone());
-                    }
-                }
-            }
+            let mut ids: Vec<u64> = self.selected_ids.iter().copied().collect();
+            ids.sort_unstable();
+            let lines: Vec<String> = ids
+                .into_iter()
+                .filter_map(|id| store.get_by_id(id))
+                .map(|e| strip_ansi_and_controls(&e.raw))
+                .collect();
             if !lines.is_empty() {
                 return lines;
             }
         }
 
         if let Some(entry) = self.selected_entry() {
-            vec![entry.raw.clone()]
+            vec![strip_ansi_and_controls(&entry.raw)]
         } else {
             Vec::new()
         }
     }
 
-    /// Returns all currently filtered raw lines (used by `Ctrl-V` editor).
+    /// Returns all currently filtered raw lines.
     pub fn all_filtered_lines(&self) -> Vec<String> {
         let store = self.active_store();
         self.filtered
@@ -433,7 +457,7 @@ impl AppState {
         if next != self.selected_index {
             self.selected_index = next;
             self.preview_scroll_offset = None;
-            // Moving off the bottom enables scroll lock; reaching the bottom resumes live tailing.
+            self.preview_jump_bottom = false;
             self.scroll_lock = next < max_idx;
         } else if next == max_idx {
             self.scroll_lock = false;
@@ -446,6 +470,7 @@ impl AppState {
         if let Some(pos) = self.filtered.iter().position(|m| m.entry_id == entry_id) {
             self.selected_index = pos;
             self.preview_scroll_offset = None;
+            self.preview_jump_bottom = false;
             self.adjust_scroll();
             true
         } else {
@@ -455,7 +480,10 @@ impl AppState {
 
     /// Jumps to the next (`forward == true`) or previous bookmarked entry in `self.filtered`.
     pub fn jump_to_next_bookmark(&mut self, forward: bool) -> bool {
-        if self.filtered.is_empty() || self.bookmarks.is_empty() {
+        if self.stream_mode == StreamMode::AdbCommand
+            || self.filtered.is_empty()
+            || self.bookmarks.is_empty()
+        {
             return false;
         }
         let len = self.filtered.len();
@@ -469,6 +497,7 @@ impl AppState {
                 self.selected_index = idx;
                 self.scroll_lock = true;
                 self.preview_scroll_offset = None;
+                self.preview_jump_bottom = false;
                 self.adjust_scroll();
                 return true;
             }
@@ -476,7 +505,7 @@ impl AppState {
         false
     }
 
-    /// Jumps to the next (`forward == true`) or previous `Error`/`Fatal` entry in `self.filtered`.
+    /// Jumps to the next (`forward == true`) or previous non-continuation `Error`/`Fatal` entry.
     pub fn jump_to_next_error(&mut self, forward: bool) -> bool {
         if self.filtered.is_empty() {
             return false;
@@ -493,12 +522,14 @@ impl AppState {
             let entry = store
                 .get_by_index(m.store_index)
                 .or_else(|| store.get_by_id(m.entry_id))?;
-            matches!(entry.level, LogLevel::Error | LogLevel::Fatal).then_some(idx)
+            (!entry.is_continuation && matches!(entry.level, LogLevel::Error | LogLevel::Fatal))
+                .then_some(idx)
         });
         if let Some(idx) = found {
             self.selected_index = idx;
             self.scroll_lock = true;
             self.preview_scroll_offset = None;
+            self.preview_jump_bottom = false;
             self.adjust_scroll();
             true
         } else {
@@ -589,6 +620,23 @@ impl AppState {
             .collect()
     }
 
+    /// Returns devices matching `device_picker_filter`.
+    pub fn filtered_devices(&self) -> Vec<DeviceInfo> {
+        let f = self.device_picker_filter.to_ascii_lowercase();
+        self.devices
+            .iter()
+            .filter(|d| {
+                f.is_empty()
+                    || d.serial.to_ascii_lowercase().contains(&f)
+                    || d.model
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&f))
+                    || d.state.as_str().to_ascii_lowercase().contains(&f)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Inserts a character at the current `query_cursor` position.
     pub fn insert_query_char(&mut self, c: char) {
         let byte_idx = char_to_byte_index(&self.query, self.query_cursor);
@@ -633,6 +681,8 @@ impl AppState {
     fn on_query_edited(&mut self) {
         self.history_cycle_index = None;
         self.history_stashed_query = None;
+        self.preview_scroll_offset = None;
+        self.preview_jump_bottom = false;
         self.parsed_query = if self.query.is_empty() {
             ParsedQuery::default()
         } else {

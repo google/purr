@@ -293,7 +293,7 @@ impl ThemePalette {
             // Solarized Dark palette
             ThemeName::Solarized => Self {
                 surface_bg: Color::Rgb(0, 43, 54),
-                panel_bg: Color::Rgb(7, 54, 66),
+                panel_bg: Color::Rgb(0, 43, 54),
                 header_bg: Color::Rgb(0, 43, 54),
                 header_fg: Color::Rgb(147, 161, 161),
                 border: Color::Rgb(88, 110, 117),

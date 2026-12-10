@@ -140,7 +140,63 @@ pub fn compute_dedup_hash(level: LogLevel, tag: &str, message: &str) -> u64 {
     hash
 }
 
-/// Parses an Android logcat timestamp (`MM-DD HH:MM:SS.mmm` or `YYYY-MM-DD HH:MM:SS.mmm`)
+/// Strips ANSI escape sequences (CSI, OSC, 2-byte ESC) and non-printable ASCII control bytes
+/// (preserving `\t`) so continuation messages and dedup hashes are never polluted by terminal
+/// escape codes.
+pub fn strip_ansi_and_controls(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+/// Parses an Android logcat timestamp (`MM-DD HH:MM:SS.mmm` or `YYYY-MM-DD HH:MM:SS.mmm`,
+/// supporting 3..=9 fractional digits for `-v threadtime`, `-v usec`, and `-v nsec`)
 /// into milliseconds since Unix epoch (using a fixed leap-year reference `2024` when year is
 /// omitted so relative deltas across Feb 29 and month boundaries remain accurate).
 pub fn parse_timestamp_ms(ts: &str) -> Option<i64> {
@@ -177,12 +233,11 @@ pub fn parse_timestamp_ms(ts: &str) -> Option<i64> {
         return None;
     }
 
-    // Support 3-digit millis or 6-digit micros by normalizing to milliseconds.
-    let millis: u32 = match frac.len() {
-        3 => frac.parse().ok()?,
-        6 => frac[..3].parse().ok()?,
-        _ => return None,
-    };
+    // Support 3..=9 fractional digits (millis / usec / nsec) by normalizing to milliseconds.
+    if !(3..=9).contains(&frac.len()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let millis: u32 = frac[..3].parse().ok()?;
 
     let date = NaiveDate::from_ymd_opt(year, month, day)?;
     let time = NaiveTime::from_hms_milli_opt(hour, min, sec, millis)?;
@@ -266,9 +321,10 @@ impl LogEntry {
 
     /// Constructs a continuation line (e.g., Java/Kotlin stack frame `\tat ...` or `Caused by:`)
     /// inheriting structured metadata from `parent` so `F1`–`F3`, `tag:`, `pid:`, and `--package`
-    /// never drop stack traces.
+    /// never drop stack traces. ANSI escape sequences and control bytes are stripped from
+    /// `message` and `dedup_hash` while preserving `raw`.
     pub fn continuation_from(id: u64, parent: &LogEntry, raw: String) -> Self {
-        let message = raw.clone();
+        let message = strip_ansi_and_controls(&raw);
         let dedup_hash = compute_dedup_hash(parent.level, &parent.tag, &message);
         Self {
             id,
@@ -614,14 +670,24 @@ pub enum AppEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize(u16, u16),
-    LogBatch(Vec<LogEntry>),
-    ConnectionChanged(ConnectionState),
+    LogBatch {
+        stream_gen: u64,
+        entries: Vec<LogEntry>,
+    },
+    ConnectionChanged {
+        stream_gen: u64,
+        state: ConnectionState,
+    },
     DevicesLoaded(Result<Vec<DeviceInfo>, String>),
     DeviceInfoLoaded(Result<DeviceInfo, String>),
     AdbCommandFinished(Result<AdbCommandResult, String>),
     BugreportFinished(Result<PathBuf, String>),
     LogcatCleared(Result<(), String>),
-    PackagePidsResolved { package: String, pids: Vec<u32> },
+    PackagePidsResolved {
+        serial: String,
+        package: String,
+        pids: Vec<u32>,
+    },
     Toast(Toast),
     Tick,
 }
@@ -688,11 +754,17 @@ mod tests {
         let y2 = parse_timestamp_ms("2026-04-20 00:00:00.750").unwrap();
         assert_eq!(y2 - y1, 1250);
 
+        // Microseconds (6 digits) and nanoseconds (9 digits)
+        let u1 = parse_timestamp_ms("04-19 10:00:00.125999").unwrap();
+        let n1 = parse_timestamp_ms("04-19 10:00:00.125999888").unwrap();
+        assert_eq!(u1, t1);
+        assert_eq!(n1, t1);
+
         assert!(parse_timestamp_ms("not-a-timestamp").is_none());
     }
 
     #[test]
-    fn continuation_inherits_parent_metadata() {
+    fn continuation_inherits_parent_metadata_and_strips_ansi() {
         let parent = LogEntry::new(
             1,
             Some("04-19 10:00:00.000".into()),
@@ -704,14 +776,21 @@ mod tests {
             "04-19 10:00:00.000  4242  4243 E AndroidRuntime: java.lang.NullPointerException"
                 .into(),
         );
-        let cont =
-            LogEntry::continuation_from(2, &parent, "\tat com.example.Main.run(Main.kt:12)".into());
+        let cont = LogEntry::continuation_from(
+            2,
+            &parent,
+            "\x1b[31m\tat com.example.Main.run(Main.kt:12)\x1b[0m".into(),
+        );
+        let cont_plain =
+            LogEntry::continuation_from(3, &parent, "\tat com.example.Main.run(Main.kt:12)".into());
         assert!(cont.is_continuation);
         assert_eq!(cont.level, LogLevel::Error);
         assert_eq!(cont.tag, "AndroidRuntime");
         assert_eq!(cont.pid, Some(4242));
         assert_eq!(cont.tid, Some(4243));
         assert_eq!(cont.timestamp_ms, parent.timestamp_ms);
+        assert_eq!(cont.message, "\tat com.example.Main.run(Main.kt:12)");
+        assert_eq!(cont.dedup_hash, cont_plain.dedup_hash);
         assert!(cont.level.matches_stream(StreamMode::Error));
     }
 }

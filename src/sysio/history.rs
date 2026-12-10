@@ -90,13 +90,20 @@ impl QueryHistory {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir_perms = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(parent, dir_perms).with_context(|| {
-                format!(
-                    "failed to set 0700 permissions on history directory {}",
-                    parent.display()
-                )
-            })?;
+            let temp_dir = std::env::temp_dir();
+            let is_shared_dir = parent == temp_dir
+                || parent == Path::new(".")
+                || parent == Path::new("/tmp")
+                || parent == Path::new("/var/tmp");
+            if !is_shared_dir {
+                let dir_perms = std::fs::Permissions::from_mode(0o700);
+                std::fs::set_permissions(parent, dir_perms).with_context(|| {
+                    format!(
+                        "failed to set 0700 permissions on history directory {}",
+                        parent.display()
+                    )
+                })?;
+            }
         }
 
         let tmp_path = self.create_atomic_temp_file(parent)?;

@@ -35,10 +35,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::engine::compute_match_spans;
 use crate::model::{
-    ConnectionState, DeviceState, LogEntry, LogLevel, PreviewMode, SortMode, StreamMode, Toast,
-    ToastLevel,
+    strip_ansi_and_controls, ConnectionState, DeviceState, LogEntry, LogLevel, PreviewMode,
+    SortMode, StreamMode, Toast, ToastLevel,
 };
-use crate::ui::ansi::{apply_highlight_spans, parse_ansi_line};
+use crate::ui::ansi::{apply_highlight_spans, parse_ansi_line, remap_match_spans_for_display};
 use crate::ui::state::{ActiveModal, AppState};
 use crate::ui::theme::ThemePalette;
 
@@ -104,27 +104,37 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
     let bg = Style::default().bg(palette.surface_bg);
     let mut left: Vec<Span<'static>> = Vec::new();
 
-    // Connection dot + device serial / offline file badge
+    // Connection dot + device serial / offline file badge (all strings sanitized)
     match &state.connection {
         ConnectionState::Connected(serial) => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_info)));
             left.push(Span::styled(
-                serial.clone(),
+                strip_ansi_and_controls(serial),
                 bg.fg(palette.header_fg).add_modifier(Modifier::BOLD),
             ));
         }
         ConnectionState::Reconnecting {
-            serial, attempt, ..
+            serial,
+            attempt,
+            last_error,
         } => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_warn)));
-            left.push(Span::styled(
-                format!("{serial} (retry #{attempt})"),
-                bg.fg(palette.level_warn),
-            ));
+            let clean_serial = strip_ansi_and_controls(serial);
+            let label = match last_error {
+                Some(err) if !err.is_empty() => format!(
+                    "{clean_serial} (retry #{attempt}: {})",
+                    truncate_with_ellipsis(&strip_ansi_and_controls(err), 24)
+                ),
+                _ => format!("{clean_serial} (retry #{attempt})"),
+            };
+            left.push(Span::styled(label, bg.fg(palette.level_warn)));
         }
         ConnectionState::Disconnected(msg) => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_error)));
-            left.push(Span::styled(msg.clone(), bg.fg(palette.level_error)));
+            left.push(Span::styled(
+                strip_ansi_and_controls(msg),
+                bg.fg(palette.level_error),
+            ));
         }
         ConnectionState::Connecting => {
             left.push(Span::styled(" ● ", bg.fg(palette.level_warn)));
@@ -136,7 +146,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palette: 
                 bg.fg(palette.accent).add_modifier(Modifier::BOLD),
             ));
             left.push(Span::styled(
-                name.clone(),
+                strip_ansi_and_controls(name),
                 bg.fg(palette.header_fg).add_modifier(Modifier::BOLD),
             ));
         }
@@ -344,18 +354,26 @@ fn render_log_viewport(
                 Style::default().fg(palette.text_muted),
             ))
         };
-        frame.render_widget(Paragraph::new(empty_line), content_area);
+        frame.render_widget(
+            Paragraph::new(empty_line).style(Style::default().bg(palette.panel_bg)),
+            content_area,
+        );
         return;
     }
 
     let start = state
         .scroll_offset
         .min(state.filtered.len().saturating_sub(1));
-    let end = (start + visible_rows).min(state.filtered.len());
-    let any_bookmarks = !state.bookmarks.is_empty();
+    let (render_start, render_end) = if state.line_wrap {
+        compute_wrapped_window(state, store, content_area.width as usize, visible_rows)
+    } else {
+        (start, (start + visible_rows).min(state.filtered.len()))
+    };
+    let any_bookmarks = state.stream_mode != StreamMode::AdbCommand && !state.bookmarks.is_empty();
+    let show_unique_col = state.unique_mode && state.stream_mode != StreamMode::AdbCommand;
 
-    let mut prev_ts_ms: Option<i64> = if start > 0 {
-        let prev_m = state.filtered[start - 1];
+    let mut prev_ts_ms: Option<i64> = if render_start > 0 {
+        let prev_m = state.filtered[render_start - 1];
         store
             .get_by_index(prev_m.store_index)
             .or_else(|| store.get_by_id(prev_m.entry_id))
@@ -366,19 +384,19 @@ fn render_log_viewport(
 
     let has_query = !state.parsed_query.clauses.is_empty();
     let row_width = content_area.width as usize;
-    let mut lines = Vec::with_capacity(end - start);
+    let mut lines = Vec::with_capacity(render_end.saturating_sub(render_start));
 
-    for (rel_idx, matched) in state.filtered[start..end].iter().enumerate() {
-        let abs_idx = start + rel_idx;
+    for (rel_idx, matched) in state.filtered[render_start..render_end].iter().enumerate() {
+        let abs_idx = render_start + rel_idx;
         let is_cursor = abs_idx == state.selected_index;
         let is_selected = state.selected_ids.contains(&matched.entry_id);
-        let is_bookmarked = state.bookmarks.contains(&matched.entry_id);
+        let is_bookmarked = any_bookmarks && state.bookmarks.contains(&matched.entry_id);
 
         if let Some(entry) = store
             .get_by_index(matched.store_index)
             .or_else(|| store.get_by_id(matched.entry_id))
         {
-            let repeat = if state.unique_mode {
+            let repeat = if show_unique_col {
                 matched.repeat_count
             } else {
                 1
@@ -415,11 +433,12 @@ fn render_log_viewport(
                 is_selected,
                 is_bookmarked,
                 any_bookmarks,
+                show_unique_col,
                 repeat,
                 delta_str.as_deref(),
                 &match_spans,
                 h_scroll,
-                false, // compact main viewport (no TID)
+                false,
                 if state.line_wrap {
                     None
                 } else {
@@ -431,7 +450,7 @@ fn render_log_viewport(
         }
     }
 
-    let mut paragraph = Paragraph::new(lines);
+    let mut paragraph = Paragraph::new(lines).style(Style::default().bg(palette.panel_bg));
     if state.line_wrap {
         paragraph = paragraph.wrap(Wrap { trim: false });
     }
@@ -450,6 +469,69 @@ fn render_log_viewport(
     }
 }
 
+/// Computes a `(start, end)` entry range for `Alt-W` wrapped mode that guarantees
+/// `state.selected_index` is visible inside `visible_rows` visual lines.
+fn compute_wrapped_window(
+    state: &AppState,
+    store: &crate::engine::LogStore,
+    width: usize,
+    visible_rows: usize,
+) -> (usize, usize) {
+    let total = state.filtered.len();
+    if total == 0 || width == 0 || visible_rows == 0 {
+        return (0, 0);
+    }
+    let cursor = state.selected_index.min(total - 1);
+    let prefix_cols = 2
+        + usize::from(!state.bookmarks.is_empty())
+        + if state.unique_mode && state.stream_mode != StreamMode::AdbCommand {
+            8
+        } else {
+            0
+        }
+        + if state.relative_time { 9 } else { 0 }
+        + 46;
+
+    let visual_height = |idx: usize| -> usize {
+        let m = state.filtered[idx];
+        let text_w = store
+            .get_by_index(m.store_index)
+            .or_else(|| store.get_by_id(m.entry_id))
+            .map(|e| {
+                let body = if e.timestamp.is_some() || !e.tag.is_empty() {
+                    e.message.width() + prefix_cols
+                } else {
+                    e.raw.width() + 2
+                };
+                body
+            })
+            .unwrap_or(1);
+        text_w.max(1).div_ceil(width).max(1)
+    };
+
+    // Walk backward from `cursor` to fill `visible_rows`, ensuring `cursor` stays on-screen.
+    let mut used = visual_height(cursor);
+    let mut start = cursor;
+    while start > 0 && used < visible_rows {
+        let h = visual_height(start - 1);
+        if used + h > visible_rows {
+            break;
+        }
+        used += h;
+        start -= 1;
+    }
+
+    // Fill any remaining space below `cursor`.
+    let mut end = cursor + 1;
+    while end < total && used < visible_rows {
+        let h = visual_height(end);
+        used += h;
+        end += 1;
+    }
+
+    (start, end)
+}
+
 fn render_column_header(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -457,20 +539,26 @@ fn render_column_header(
     palette: &ThemePalette,
 ) {
     let style = Style::default()
+        .bg(palette.panel_bg)
         .fg(palette.text_muted)
         .add_modifier(Modifier::BOLD);
 
     let text = if state.stream_mode == StreamMode::AdbCommand {
         match &state.adb_cmd_last {
-            Some(cmd) if state.adb_cmd_running => format!("   ADB SHELL OUTPUT — {cmd} (running…)"),
-            Some(cmd) => format!("   ADB SHELL OUTPUT — {cmd}"),
+            Some(cmd) if state.adb_cmd_running => format!(
+                "   ADB SHELL OUTPUT — {} (running…)",
+                strip_ansi_and_controls(cmd)
+            ),
+            Some(cmd) => format!("   ADB SHELL OUTPUT — {}", strip_ansi_and_controls(cmd)),
             None => "   ADB SHELL OUTPUT".to_owned(),
         }
     } else {
         let bm_pad = if state.bookmarks.is_empty() { "" } else { " " };
+        let uniq_col = if state.unique_mode { "COUNT   " } else { "" };
         let delta_col = if state.relative_time { "   DELTA " } else { "" };
+        // Exact alignment with data rows: gutter(2) + bm + uniq + delta + TIME(12) + " " + PID(5) + " " + LVL(3) + "  " + TAG(20) + "  " + MESSAGE
         format!(
-            "  {bm_pad}{delta_col}{:<12} {:>5}  LVL  {:<width$}  MESSAGE",
+            "  {bm_pad}{uniq_col}{delta_col}{:<12} {:>5} LVL  {:<width$}  MESSAGE",
             "TIME",
             "PID",
             "TAG",
@@ -478,7 +566,10 @@ fn render_column_header(
         )
     };
 
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(text, style))).style(style),
+        area,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,6 +579,7 @@ fn format_log_line(
     is_selected: bool,
     is_bookmarked: bool,
     any_bookmarks: bool,
+    show_unique_col: bool,
     repeat_count: u32,
     delta_str: Option<&str>,
     match_spans: &[(usize, usize)],
@@ -499,7 +591,7 @@ fn format_log_line(
     let row_bg = if is_cursor {
         Style::default().bg(palette.cursor_bg)
     } else {
-        Style::default()
+        Style::default().bg(palette.panel_bg)
     };
 
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -522,14 +614,19 @@ fn format_log_line(
         ));
     }
 
-    // Unique repeat count badge
-    if repeat_count > 1 {
-        spans.push(Span::styled(
-            format!("[×{repeat_count}] "),
-            row_bg
-                .fg(palette.repeat_badge_fg)
-                .add_modifier(Modifier::BOLD),
-        ));
+    // Fixed-width Unique Mode repeat count column so all columns stay aligned
+    if show_unique_col {
+        if repeat_count > 1 {
+            let badge = format!("[×{repeat_count}]");
+            spans.push(Span::styled(
+                format!("{badge:<7} "),
+                row_bg
+                    .fg(palette.repeat_badge_fg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled("        ", row_bg));
+        }
     }
 
     let muted_fg = if is_cursor {
@@ -620,12 +717,13 @@ fn format_log_line(
             spans.push(Span::styled("  ", row_bg));
         }
 
-        // Message body: ANSI-parsed, search-highlighted, horizontally scrolled (gutter stays pinned!)
+        // Message body: ANSI-parsed, tab-aware search-highlighted, horizontally scrolled
         let msg_base = palette.message_base_style(entry.level, is_cursor);
         let mut msg_spans = parse_ansi_line(&entry.message, msg_base);
         if !match_spans.is_empty() {
+            let remapped = remap_match_spans_for_display(&entry.message, match_spans);
             msg_spans =
-                apply_highlight_spans(msg_spans, match_spans, palette.match_highlight_style());
+                apply_highlight_spans(msg_spans, &remapped, palette.match_highlight_style());
         }
         if h_scroll > 0 {
             msg_spans = apply_horizontal_scroll(msg_spans, h_scroll);
@@ -635,12 +733,15 @@ fn format_log_line(
         let base = if is_cursor {
             row_bg.fg(palette.text_primary)
         } else {
-            Style::default().fg(palette.text_primary)
+            Style::default()
+                .bg(palette.panel_bg)
+                .fg(palette.text_primary)
         };
         let mut raw_spans = parse_ansi_line(&entry.raw, base);
         if !match_spans.is_empty() {
+            let remapped = remap_match_spans_for_display(&entry.raw, match_spans);
             raw_spans =
-                apply_highlight_spans(raw_spans, match_spans, palette.match_highlight_style());
+                apply_highlight_spans(raw_spans, &remapped, palette.match_highlight_style());
         }
         if h_scroll > 0 {
             raw_spans = apply_horizontal_scroll(raw_spans, h_scroll);
@@ -848,24 +949,29 @@ fn render_preview_pane(
     };
 
     let target_pos = window.iter().position(|e| e.id == target_id).unwrap_or(0);
-    let any_bookmarks = !state.bookmarks.is_empty();
+    let any_bookmarks = state.stream_mode != StreamMode::AdbCommand && !state.bookmarks.is_empty();
     let lines: Vec<Line<'static>> = window
         .iter()
         .map(|entry| {
             let is_target = entry.id == target_id;
-            let is_bm = state.bookmarks.contains(&entry.id);
+            let is_bm = any_bookmarks && state.bookmarks.contains(&entry.id);
             format_log_line(
                 entry,
                 is_target,
                 false,
                 is_bm,
                 any_bookmarks,
+                false,
                 1,
                 None,
                 &[],
                 0,
-                true, // full timestamp + PID + TID in context preview
-                Some(content_area.width as usize),
+                true,
+                if state.line_wrap {
+                    None
+                } else {
+                    Some(content_area.width as usize)
+                },
                 palette,
             )
         })
@@ -874,16 +980,24 @@ fn render_preview_pane(
     let visible = content_area.height as usize;
     let default_center = target_pos.saturating_sub(visible / 2);
     let max_scroll = lines.len().saturating_sub(visible);
-    let scroll = match state.preview_scroll_offset {
-        None => default_center.min(max_scroll),
-        Some(explicit) => explicit.min(max_scroll),
+    state.last_preview_max_scroll.set(max_scroll);
+    let scroll = if state.preview_jump_bottom {
+        max_scroll
+    } else {
+        match state.preview_scroll_offset {
+            None => default_center.min(max_scroll),
+            Some(explicit) => explicit.min(max_scroll),
+        }
     };
     state.last_preview_scroll.set(scroll);
 
-    frame.render_widget(
-        Paragraph::new(lines).scroll((scroll as u16, 0)),
-        content_area,
-    );
+    let mut preview_p = Paragraph::new(lines)
+        .style(Style::default().bg(palette.panel_bg))
+        .scroll((scroll as u16, 0));
+    if state.line_wrap {
+        preview_p = preview_p.wrap(Wrap { trim: false });
+    }
+    frame.render_widget(preview_p, content_area);
 
     if has_scrollbar {
         let mut sb_state = ScrollbarState::new(window.len()).position(scroll);
@@ -905,33 +1019,41 @@ fn render_search_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palett
     let total_width = area.width as usize;
 
     let toast_opt = effective_toast(state);
-    let toast_span: Option<Span<'static>> = toast_opt.map(|t| {
+    // Reserve up to half the bar (or remaining space) for a truncated inline toast so it never vanishes.
+    let toast_budget = if toast_opt.is_some() && total_width >= 24 {
+        (total_width / 2).max(16)
+    } else {
+        0
+    };
+    let toast_span: Option<Span<'static>> = toast_opt.and_then(|t| {
+        if toast_budget < 6 {
+            return None;
+        }
         let (icon, color) = match t.level {
             ToastLevel::Info => ("ℹ ", palette.toast_info),
             ToastLevel::Success => ("✓ ", palette.toast_success),
             ToastLevel::Warning => ("⚠ ", palette.toast_warn),
             ToastLevel::Error => ("✗ ", palette.toast_error),
         };
-        Span::styled(
-            format!(" {icon}{} ", t.message),
+        let clean_msg = strip_ansi_and_controls(&t.message);
+        let msg_budget = toast_budget.saturating_sub(icon.width() + 2).max(1);
+        let clipped = truncate_with_ellipsis(&clean_msg, msg_budget);
+        Some(Span::styled(
+            format!(" {icon}{clipped} "),
             Style::default()
                 .bg(palette.pill_bg)
                 .fg(color)
                 .add_modifier(Modifier::BOLD),
-        )
+        ))
     });
 
     let toast_width = toast_span
         .as_ref()
-        .map(|s| s.content.width() + 2)
+        .map(|s| s.content.width() + 1)
         .unwrap_or(0);
     let avail_for_query = total_width
         .saturating_sub(prompt_width)
-        .saturating_sub(if total_width > toast_width + 20 {
-            toast_width
-        } else {
-            0
-        })
+        .saturating_sub(toast_width)
         .max(1);
 
     let (visible_query, cursor_col) =
@@ -957,9 +1079,11 @@ fn render_search_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState, palett
     if let Some(t_span) = toast_span {
         let used = prompt_width + text_width;
         let tw = t_span.content.width();
-        if total_width > used + tw + 1 {
+        if total_width >= used + tw {
             let pad = total_width - used - tw;
-            spans.push(Span::styled(" ".repeat(pad), bg));
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), bg));
+            }
             spans.push(t_span);
         }
     }
@@ -1005,7 +1129,10 @@ fn render_footer_hints(frame: &mut Frame<'_>, area: Rect, palette: &ThemePalette
         ));
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(palette.panel_bg)),
+        area,
+    );
 }
 
 /// Computes the horizontally scrolled slice of `query` visible inside `max_cols` columns,
@@ -1070,9 +1197,9 @@ fn render_device_picker_modal(
     state: &AppState,
     palette: &ThemePalette,
 ) {
-    let desired_h =
-        (state.devices.len().max(1) + 5).min(area.height.saturating_sub(2) as usize) as u16;
-    let popup = centered_rect_fixed_height(72, desired_h.max(7), area);
+    let devices = state.filtered_devices();
+    let desired_h = (devices.len().max(1) + 7).min(area.height.saturating_sub(2) as usize) as u16;
+    let popup = centered_rect_fixed_height(74, desired_h.max(9), area);
     frame.render_widget(Clear, popup);
 
     let block = modal_block(" Select ADB Device (F5) ", palette.border_focus, palette);
@@ -1083,15 +1210,44 @@ fn render_device_picker_modal(
         return;
     }
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if state.devices.is_empty() {
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled(
+                "Filter: ",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                strip_ansi_and_controls(&state.device_picker_filter),
+                Style::default().fg(palette.text_primary),
+            ),
+        ]),
+        Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(palette.border),
+        )),
+    ];
+
+    if devices.is_empty() {
+        let msg = if state.devices.is_empty() {
+            "No ADB devices found. Press 'r' to refresh or Esc to close."
+        } else {
+            "No devices match filter."
+        };
         lines.push(Line::from(Span::styled(
-            "No ADB devices found. Press 'r' to refresh or Esc to close.",
+            msg,
             Style::default().fg(palette.level_warn),
         )));
     } else {
-        for (idx, dev) in state.devices.iter().enumerate() {
-            let is_selected = idx == state.device_picker_index;
+        let max_items = inner.height.saturating_sub(4).max(1) as usize;
+        let selected = state
+            .device_picker_index
+            .min(devices.len().saturating_sub(1));
+        let start = selected.saturating_sub(max_items.saturating_sub(1));
+        for (offset, dev) in devices.iter().skip(start).take(max_items).enumerate() {
+            let idx = start + offset;
+            let is_selected = idx == selected;
             let row_style = if is_selected {
                 Style::default()
                     .bg(palette.cursor_bg)
@@ -1104,8 +1260,10 @@ fn render_device_picker_modal(
                 DeviceState::Offline | DeviceState::Unauthorized => palette.level_error,
                 _ => palette.level_warn,
             };
-            let model = dev.model.as_deref().unwrap_or("-");
-            let sdk = dev.sdk.as_deref().unwrap_or("-");
+            let clean_serial = strip_ansi_and_controls(&dev.serial);
+            let clean_state = strip_ansi_and_controls(dev.state.as_str());
+            let clean_model = strip_ansi_and_controls(dev.model.as_deref().unwrap_or("-"));
+            let clean_sdk = strip_ansi_and_controls(dev.sdk.as_deref().unwrap_or("-"));
             let active_marker = if state.current_serial.as_deref() == Some(dev.serial.as_str()) {
                 " [active]"
             } else {
@@ -1118,15 +1276,18 @@ fn render_device_picker_modal(
                     row_style.fg(palette.accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{:<22} ", truncate_with_ellipsis(&dev.serial, 22)),
+                    format!("{:<22} ", truncate_with_ellipsis(&clean_serial, 22)),
                     row_style.add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{:<12} ", dev.state.as_str()),
+                    format!("{:<12} ", truncate_with_ellipsis(&clean_state, 12)),
                     row_style.fg(state_color),
                 ),
                 Span::styled(
-                    format!("model:{:<16} sdk:{sdk}", truncate_with_ellipsis(model, 16)),
+                    format!(
+                        "model:{:<16} sdk:{clean_sdk}",
+                        truncate_with_ellipsis(&clean_model, 16)
+                    ),
                     row_style,
                 ),
                 Span::styled(active_marker, row_style.fg(palette.level_info)),
@@ -1136,11 +1297,11 @@ fn render_device_picker_modal(
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ Navigate · Enter Connect · r Refresh · Esc Close",
+        "Type to filter · ↑/↓ Navigate · Enter Connect · F5/Ctrl-R Refresh · Esc Close",
         Style::default().fg(palette.text_muted),
     )));
 
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_history_modal(
@@ -1399,10 +1560,13 @@ fn render_stats_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, palet
             Style::default().fg(palette.text_muted),
         )));
     } else {
-        let max_items = inner.height.saturating_sub(8) as usize;
+        let max_items = inner.height.saturating_sub(8).max(1) as usize;
+        let selected = state.stats_modal_index.min(tags.len().saturating_sub(1));
+        let start = selected.saturating_sub(max_items.saturating_sub(1));
         let max_count = tags.first().map(|t| t.count).unwrap_or(1).max(1) as f64;
-        for (idx, stat) in tags.iter().take(max_items.max(1)).enumerate() {
-            let is_selected = idx == state.stats_modal_index;
+        for (offset, stat) in tags.iter().skip(start).take(max_items).enumerate() {
+            let idx = start + offset;
+            let is_selected = idx == selected;
             let style = if is_selected {
                 Style::default()
                     .bg(palette.cursor_bg)
@@ -1614,7 +1778,7 @@ fn help_columns(palette: &ThemePalette) -> (Vec<Line<'static>>, Vec<Line<'static
         item("Ctrl-F", "Jump to selected line"),
         item("Ctrl-J / U", "Sort / Unique Mode"),
         item("Ctrl-B", "Toggle line bookmark"),
-        item("Alt-[ / Alt-]", "Prev / Next bookmark"),
+        item("Alt-, / Alt-.", "Prev / Next bookmark"),
         item("Alt-E / A-S-E", "Next / Prev Error/Fatal"),
         item("Alt-W / Alt-T", "Line wrap / Delta ΔT"),
         item("Alt-C / Alt-M", "Cycle theme / Mouse"),

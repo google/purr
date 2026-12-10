@@ -19,8 +19,10 @@ use std::borrow::Cow;
 
 use crate::model::{DeviceInfo, DeviceState, LogEntry, LogLevel};
 
-/// Strips ANSI escape sequences (CSI, OSC, and 2-byte ESC sequences) from `input`.
-/// Zero-allocation fast path when no ESC (`0x1b`) byte is present.
+/// Strips ANSI escape sequences (CSI, OSC, DCS/APC/PM/SOS string sequences, and 2-byte ESC
+/// sequences) from `input`. Always advances on valid UTF-8 char boundaries (never panics on
+/// `ESC` followed by a multi-byte UTF-8 character). Zero-allocation fast path when no ESC
+/// (`0x1b`) byte is present.
 pub fn strip_ansi(input: &str) -> Cow<'_, str> {
     if !input.as_bytes().contains(&0x1b) {
         return Cow::Borrowed(input);
@@ -42,18 +44,19 @@ pub fn strip_ansi(input: &str) -> Cow<'_, str> {
                 break;
             }
             match bytes[i] {
-                // CSI: ESC [ ... final byte in 0x40..=0x7E
+                // CSI: ESC [ <parameter/intermediate bytes 0x20..=0x3F>* <final byte 0x40..=0x7E>
                 b'[' => {
                     i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
                         i += 1;
                     }
-                    if i < bytes.len() {
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
                         i += 1;
                     }
                 }
-                // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
-                b']' => {
+                // OSC (ESC ]), DCS (ESC P), APC (ESC _), PM (ESC ^), SOS (ESC X):
+                // terminated by BEL (0x07) or ST (ESC \) or end-of-string.
+                b']' | b'P' | b'_' | b'^' | b'X' => {
                     i += 1;
                     while i < bytes.len() {
                         if bytes[i] == 0x07 {
@@ -67,9 +70,10 @@ pub fn strip_ansi(input: &str) -> Cow<'_, str> {
                         i += 1;
                     }
                 }
-                // Simple 2-byte escape sequence
+                // Simple 2-byte escape sequence (UTF-8 char-boundary safe!).
                 _ => {
-                    i += 1;
+                    let step = input[i..].chars().next().map_or(1, char::len_utf8);
+                    i += step;
                 }
             }
             last_copy = i;
@@ -84,14 +88,29 @@ pub fn strip_ansi(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Stateful line parser for Android `logcat -v threadtime` / `-v year,threadtime` streams
-/// with multiline stack-trace / continuation awareness.
+/// Strips ANSI escape sequences and C0/C1 control characters (`\x00-\x08`, `\x0b-\x1f`, `\x7f`,
+/// `\u{0080}-\u{009f}`; also `\t` when `preserve_tab` is `false`).
+pub(crate) fn sanitize_control_chars(input: &str, preserve_tab: bool) -> String {
+    let clean = strip_ansi(input);
+    clean
+        .chars()
+        .filter(|&c| {
+            if c == '\t' {
+                return preserve_tab;
+            }
+            !c.is_control()
+        })
+        .collect()
+}
+
+/// Stateful line parser for Android `logcat -v threadtime` / `-v year,threadtime` / `-v uid`
+/// streams with multiline stack-trace / continuation awareness.
 ///
 /// When a non-empty, non-banner line does not match the threadtime header format and a
 /// previously parsed parent entry exists, it is emitted via [`LogEntry::continuation_from`]
 /// so stack frames (`\tat ...`, `Caused by: ...`, `... N more`) inherit the parent's
 /// `(level, tag, pid, tid, timestamp)` and are never dropped by `F1`–`F3`, `tag:`, `pid:`,
-/// or `--package` filters. Logcat banners (`--------- ...`) reset the parent context.
+/// or `--package` filters. Logcat banners (`--------- ...`) and blank lines reset the parent.
 #[derive(Debug, Default, Clone)]
 pub struct LogcatLineParser {
     last_parent: Option<LogEntry>,
@@ -129,12 +148,8 @@ impl LogcatLineParser {
             return entry;
         }
 
-        if clean_str.starts_with("--------- ") {
+        if clean_str.starts_with("--------- ") || clean_str.trim().is_empty() {
             self.last_parent = None;
-            return LogEntry::raw_line(id, raw.to_owned());
-        }
-
-        if clean_str.trim().is_empty() {
             return LogEntry::raw_line(id, raw.to_owned());
         }
 
@@ -188,6 +203,18 @@ struct ParsedThreadtime {
     message: String,
 }
 
+fn parse_level_token(tok: &str) -> Option<LogLevel> {
+    if tok.len() != 1 {
+        return None;
+    }
+    let level = LogLevel::from_char(tok.chars().next()?);
+    if level == LogLevel::Unknown {
+        None
+    } else {
+        Some(level)
+    }
+}
+
 fn parse_threadtime_clean(line: &str) -> Option<ParsedThreadtime> {
     if line.is_empty() || line.starts_with("--------- ") {
         return None;
@@ -203,34 +230,40 @@ fn parse_threadtime_clean(line: &str) -> Option<ParsedThreadtime> {
         return None;
     }
 
-    let (pid_tok, rest) = split_next_token(rest)?;
-    let pid: u32 = pid_tok.parse().ok()?;
+    let (tok1, rest1) = split_next_token(rest)?;
+    let (tok2, rest2) = split_next_token(rest1)?;
+    let (tok3, rest3) = split_next_token(rest2)?;
 
-    let (tid_tok, rest) = split_next_token(rest)?;
-    let tid: u32 = tid_tok.parse().ok()?;
-
-    let (level_tok, after_level) = split_next_token(rest)?;
-    if level_tok.len() != 1 {
-        return None;
-    }
-    let level_char = level_tok.chars().next()?;
-    let level = LogLevel::from_char(level_char);
-    if level == LogLevel::Unknown {
-        return None;
-    }
+    // Standard `threadtime`: `<date> <time> <pid> <tid> <L> <tag>: <msg>`
+    // Dumpstate `-v uid`:    `<date> <time> <uid> <pid> <tid> <L> <tag>: <msg>`
+    let (pid, tid, level, after_level) = if let (Ok(pid), Ok(tid), Some(level)) = (
+        tok1.parse::<u32>(),
+        tok2.parse::<u32>(),
+        parse_level_token(tok3),
+    ) {
+        (pid, tid, level, rest3)
+    } else {
+        let pid: u32 = tok2.parse().ok()?;
+        let tid: u32 = tok3.parse().ok()?;
+        let (level_tok, rest4) = split_next_token(rest3)?;
+        let level = parse_level_token(level_tok)?;
+        (pid, tid, level, rest4)
+    };
 
     // Standard `threadtime` places a single space after the level letter before the tag field.
     let tag_and_msg = after_level.strip_prefix(' ').unwrap_or(after_level);
-    let (tag, message) = split_tag_and_message(tag_and_msg)?;
+    let (raw_tag, raw_message) = split_tag_and_message(tag_and_msg)?;
 
+    let tag = sanitize_control_chars(raw_tag, false);
+    let message = sanitize_control_chars(raw_message, true);
     let timestamp = format!("{date_tok} {time_tok}");
     Some(ParsedThreadtime {
         timestamp,
         pid,
         tid,
         level,
-        tag: tag.to_owned(),
-        message: message.to_owned(),
+        tag,
+        message,
     })
 }
 
@@ -282,14 +315,32 @@ fn is_valid_time_token(tok: &str) -> bool {
         && b[9..].iter().all(u8::is_ascii_digit)
 }
 
-/// Splits `Tag   : message` while gracefully handling colons inside tags or messages.
+/// Splits `Tag   : message` while gracefully handling colons inside tags, short tags ending
+/// in `:` (e.g. `Foo:    : msg` -> tag `"Foo:"`), and colons in messages.
 fn split_tag_and_message(s: &str) -> Option<(&str, &str)> {
     // Prefer the canonical threadtime `": "` delimiter so tags like `My:Tag  : msg: 1`
     // split cleanly at the padded `": "` boundary rather than the colon inside `My:Tag`.
     if let Some(idx) = s.find(": ") {
-        let tag = s[..idx].trim();
-        let msg = &s[idx + 2..];
-        return Some((tag, msg));
+        let before = &s[..idx];
+        let rest = &s[idx + 2..];
+        // Handle short tags ending in `:` padded by `%-8s: ` (e.g. `Foo:    : msg` or `FooBar: : msg`):
+        // if the char immediately before `:` is non-space and the remainder is spaces followed by
+        // `": "` (or trailing `":"`), advance to that real delimiter.
+        let prev_is_non_space = before.as_bytes().last().is_some_and(|&b| b != b' ');
+        if prev_is_non_space {
+            let trimmed_rest = rest.trim_start_matches(' ');
+            if let Some(msg) = trimmed_rest.strip_prefix(": ") {
+                let pad_len = rest.len() - trimmed_rest.len();
+                let tag = s[..idx + 2 + pad_len].trim();
+                return Some((tag, msg));
+            }
+            if trimmed_rest == ":" {
+                let pad_len = rest.len() - trimmed_rest.len();
+                let tag = s[..idx + 2 + pad_len].trim();
+                return Some((tag, ""));
+            }
+        }
+        return Some((before.trim(), rest));
     }
 
     // Empty message where trailing space after `:` was stripped (e.g. `My:Tag:` or `MyTag:`).
@@ -307,7 +358,7 @@ fn split_tag_and_message(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Parses `adb devices -l` stdout into a list of [`DeviceInfo`].
+/// Parses `adb devices -l` stdout into a list of [`DeviceInfo`], sorted by `serial`.
 pub fn parse_devices_output(stdout: &str) -> Vec<DeviceInfo> {
     let mut devices = Vec::new();
     for line in stdout.lines() {
@@ -317,26 +368,43 @@ pub fn parse_devices_output(stdout: &str) -> Vec<DeviceInfo> {
             continue;
         }
 
-        let mut parts = trimmed.split_whitespace();
-        let Some(serial) = parts.next() else {
+        let mut parts = trimmed.split_whitespace().peekable();
+        let Some(raw_serial) = parts.next() else {
             continue;
         };
         let Some(state_str) = parts.next() else {
             continue;
         };
 
-        let mut info = DeviceInfo::new(serial, DeviceState::from_adb_str(state_str));
+        let serial = sanitize_control_chars(raw_serial, false);
+        if serial.is_empty() {
+            continue;
+        }
+
+        let state = if state_str == "no" && parts.peek().copied() == Some("permissions") {
+            let _ = parts.next();
+            DeviceState::Unauthorized
+        } else {
+            DeviceState::from_adb_str(state_str)
+        };
+
+        let mut info = DeviceInfo::new(serial, state);
         for kv in parts {
             if let Some((k, v)) = kv.split_once(':') {
+                let clean_v = sanitize_control_chars(v, false);
+                if clean_v.is_empty() {
+                    continue;
+                }
                 match k {
-                    "model" => info.model = Some(v.to_owned()),
-                    "product" => info.product = Some(v.to_owned()),
+                    "model" => info.model = Some(clean_v),
+                    "product" => info.product = Some(clean_v),
                     _ => {}
                 }
             }
         }
         devices.push(info);
     }
+    devices.sort_by(|a, b| a.serial.cmp(&b.serial));
     devices
 }
 
@@ -345,9 +413,9 @@ pub fn parse_gms_version(dumpsys_stdout: &str) -> Option<String> {
     for line in dumpsys_stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("versionName=") {
-            let val = rest.trim();
+            let val = sanitize_control_chars(rest.trim(), false);
             if !val.is_empty() {
-                return Some(val.to_owned());
+                return Some(val);
             }
         }
     }
@@ -475,30 +543,107 @@ ABC123                 unauthorized usb:1-1 transport_id:3
 DEF456                 recovery product:husky model:Pixel_8_Pro transport_id:4
 GHI789                 sideload
 JKL012                 bootloader
+NOP999                 no permissions (udev rules) usb:1-2 transport_id:5
 ";
         let devices = parse_devices_output(sample);
-        assert_eq!(devices.len(), 6);
+        assert_eq!(devices.len(), 7);
 
-        assert_eq!(devices[0].serial, "emulator-5554");
-        assert_eq!(devices[0].state, DeviceState::Device);
-        assert_eq!(devices[0].model.as_deref(), Some("Pixel_9_Pro"));
-        assert_eq!(devices[0].product.as_deref(), Some("sdk_gphone64_x86_64"));
+        // Sorted lexicographically by serial.
+        assert_eq!(devices[0].serial, "192.168.1.5:5555");
+        assert_eq!(devices[0].state, DeviceState::Offline);
 
-        assert_eq!(devices[1].serial, "192.168.1.5:5555");
-        assert_eq!(devices[1].state, DeviceState::Offline);
+        assert_eq!(devices[1].serial, "ABC123");
+        assert_eq!(devices[1].state, DeviceState::Unauthorized);
 
-        assert_eq!(devices[2].serial, "ABC123");
-        assert_eq!(devices[2].state, DeviceState::Unauthorized);
+        assert_eq!(devices[2].serial, "DEF456");
+        assert_eq!(devices[2].state, DeviceState::Recovery);
+        assert_eq!(devices[2].model.as_deref(), Some("Pixel_8_Pro"));
 
-        assert_eq!(devices[3].serial, "DEF456");
-        assert_eq!(devices[3].state, DeviceState::Recovery);
-        assert_eq!(devices[3].model.as_deref(), Some("Pixel_8_Pro"));
+        assert_eq!(devices[3].serial, "GHI789");
+        assert_eq!(devices[3].state, DeviceState::Sideload);
 
-        assert_eq!(devices[4].serial, "GHI789");
-        assert_eq!(devices[4].state, DeviceState::Sideload);
+        assert_eq!(devices[4].serial, "JKL012");
+        assert_eq!(devices[4].state, DeviceState::Unknown("bootloader".into()));
 
-        assert_eq!(devices[5].serial, "JKL012");
-        assert_eq!(devices[5].state, DeviceState::Unknown("bootloader".into()));
+        assert_eq!(devices[5].serial, "NOP999");
+        assert_eq!(devices[5].state, DeviceState::Unauthorized);
+
+        assert_eq!(devices[6].serial, "emulator-5554");
+        assert_eq!(devices[6].state, DeviceState::Device);
+        assert_eq!(devices[6].model.as_deref(), Some("Pixel_9_Pro"));
+        assert_eq!(devices[6].product.as_deref(), Some("sdk_gphone64_x86_64"));
+    }
+
+    #[test]
+    fn strip_ansi_utf8_and_dcs_apc_no_panic() {
+        // ESC followed by multi-byte UTF-8 `é` (\xc3\xa9) must never panic!
+        let esc_utf8 = "\x1b\u{00e9}hello";
+        assert_eq!(strip_ansi(esc_utf8).as_ref(), "hello");
+
+        // Malformed CSI interrupted by UTF-8 must not panic.
+        let bad_csi = "pre\x1b[12\u{00e9}post";
+        assert_eq!(strip_ansi(bad_csi).as_ref(), "pre\u{00e9}post");
+
+        // DCS, APC, PM, SOS sequences terminated by ST (ESC \) must strip payloads completely.
+        let dcs = "A\x1bP1$rpayload\x1b\\B\x1b_apc_data\x1b\\C\x1b^pm\x1b\\D\x1bXsos\x1b\\E";
+        assert_eq!(strip_ansi(dcs).as_ref(), "ABCDE");
+
+        // C0/C1 control chars stripped from tags and device fields.
+        let ctrl_line = "01-15 12:34:56.789  100  200 I Bad\x07\u{009b}Tag: msg\x00\twith\x7ftab";
+        let entry = parse_logcat_line(ctrl_line, 1);
+        assert_eq!(entry.tag, "BadTag");
+        assert_eq!(entry.message, "msg\twithtab");
+    }
+
+    #[test]
+    fn parse_dumpstate_uid_format_and_short_colon_tags() {
+        let uid_num = "01-15 12:34:56.789  1000  1234  5678 I ActivityManager: Start proc";
+        let e1 = parse_logcat_line(uid_num, 1);
+        assert_eq!(e1.timestamp.as_deref(), Some("01-15 12:34:56.789"));
+        assert_eq!(e1.pid, Some(1234));
+        assert_eq!(e1.tid, Some(5678));
+        assert_eq!(e1.level, LogLevel::Info);
+        assert_eq!(e1.tag, "ActivityManager");
+        assert_eq!(e1.message, "Start proc");
+
+        let uid_str = "2026-01-15 12:34:56.789123 u0_a123  2222  3333 E MyTag   : crash";
+        let e2 = parse_logcat_line(uid_str, 2);
+        assert_eq!(e2.timestamp.as_deref(), Some("2026-01-15 12:34:56.789123"));
+        assert_eq!(e2.pid, Some(2222));
+        assert_eq!(e2.tid, Some(3333));
+        assert_eq!(e2.level, LogLevel::Error);
+        assert_eq!(e2.tag, "MyTag");
+        assert_eq!(e2.message, "crash");
+
+        // Short tag ending in `:` padded by `%-8s: `.
+        let colon_tag = "01-15 12:34:56.789  100  200 W Foo:    : msg";
+        let e3 = parse_logcat_line(colon_tag, 3);
+        assert_eq!(e3.tag, "Foo:");
+        assert_eq!(e3.message, "msg");
+
+        let colon_tag_7 = "01-15 12:34:56.789  100  200 W FooBar: : msg";
+        let e4 = parse_logcat_line(colon_tag_7, 4);
+        assert_eq!(e4.tag, "FooBar:");
+        assert_eq!(e4.message, "msg");
+
+        // Normal padded tag whose message literally starts with `: `.
+        let msg_colon = "01-15 12:34:56.789  100  200 W MyTag   : : msg";
+        let e5 = parse_logcat_line(msg_colon, 5);
+        assert_eq!(e5.tag, "MyTag");
+        assert_eq!(e5.message, ": msg");
+    }
+
+    #[test]
+    fn stateful_parser_blank_line_resets_parent() {
+        let mut parser = LogcatLineParser::new();
+        let _ = parser.parse_line("01-15 12:34:56.789  100  200 E Tag: err", 1);
+        let blank = parser.parse_line("   ", 2);
+        assert!(!blank.is_continuation);
+        assert_eq!(blank.level, LogLevel::Unknown);
+
+        let after_blank = parser.parse_line("orphan after blank", 3);
+        assert!(!after_blank.is_continuation);
+        assert_eq!(after_blank.level, LogLevel::Unknown);
     }
 
     #[test]

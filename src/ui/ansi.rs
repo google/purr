@@ -15,17 +15,29 @@
 //! Safe ANSI SGR escape sequence parser for log lines and ADB command output.
 //!
 //! Converts SGR color/style codes into `ratatui::text::Span`s while stripping
-//! non-SGR control sequences (CSI, OSC, raw control bytes) so untrusted device
-//! logs can never corrupt the user's terminal.
+//! non-SGR control sequences (CSI, OSC, DCS, APC, PM, SOS, raw control bytes)
+//! so untrusted device logs can never corrupt the user's terminal.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
+use crate::ui::theme::ThemePalette;
+
 /// Parses a single line containing optional ANSI SGR escape codes into styled `Span`s.
 ///
-/// Any non-SGR escape sequence or unsafe control character (other than space/tab)
-/// is stripped.
+/// Any non-SGR escape sequence (CSI, OSC, DCS, APC, PM, SOS) or unsafe control character
+/// is stripped. When `NO_COLOR` is active, embedded SGR color codes are stripped while
+/// preserving safe monochrome text.
 pub fn parse_ansi_line(input: &str, base_style: Style) -> Vec<Span<'static>> {
+    parse_ansi_line_with_color(input, base_style, !ThemePalette::is_no_color_enabled())
+}
+
+/// Inner parser allowing deterministic testing of `allow_sgr_colors = false` (`NO_COLOR`).
+pub fn parse_ansi_line_with_color(
+    input: &str,
+    base_style: Style,
+    allow_sgr_colors: bool,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut current_style = base_style;
     let mut buf = String::new();
@@ -45,18 +57,18 @@ pub fn parse_ansi_line(input: &str, base_style: Style) -> Vec<Span<'static>> {
                         }
                         params.push(c);
                     }
-                    if final_byte == Some('m') {
+                    if final_byte == Some('m') && allow_sgr_colors {
                         if !buf.is_empty() {
                             spans.push(Span::styled(std::mem::take(&mut buf), current_style));
                         }
                         apply_sgr(&params, base_style, &mut current_style);
                     }
                 }
-                Some(']') => {
-                    // OSC sequence: consume until BEL (\x07) or ST (ESC \)
-                    chars.next();
+                // OSC (`]`), DCS (`P`), SOS (`X`), PM (`^`), APC (`_`): consume until BEL or ST (ESC \)
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let is_osc = chars.next() == Some(']');
                     while let Some(c) = chars.next() {
-                        if c == '\x07' {
+                        if is_osc && c == '\x07' {
                             break;
                         }
                         if c == '\x1b' && chars.peek() == Some(&'\\') {
@@ -87,6 +99,88 @@ pub fn parse_ansi_line(input: &str, base_style: Style) -> Vec<Span<'static>> {
     spans
 }
 
+/// Maps byte ranges computed on `original` (which may contain `\t` or ANSI/control bytes)
+/// to byte offsets in the tab-expanded, ANSI-stripped display text emitted by `parse_ansi_line`.
+pub fn remap_match_spans_for_display(
+    original: &str,
+    ranges: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if ranges.is_empty() || !original.contains('\t') && !original.contains('\x1b') {
+        return ranges.to_vec();
+    }
+
+    // Build byte-index mapping: orig_byte -> display_byte.
+    let mut map = vec![0usize; original.len() + 1];
+    let mut display_pos = 0usize;
+    let bytes = original.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        map[i] = display_pos;
+        if bytes[i] == b'\x1b' {
+            i += 1;
+            if i < bytes.len() {
+                match bytes[i] {
+                    b'[' => {
+                        i += 1;
+                        while i < bytes.len() {
+                            let b = bytes[i];
+                            map[i] = display_pos;
+                            i += 1;
+                            if (b'@'..=b'~').contains(&b) {
+                                break;
+                            }
+                        }
+                    }
+                    b']' | b'P' | b'X' | b'^' | b'_' => {
+                        let is_osc = bytes[i] == b']';
+                        i += 1;
+                        while i < bytes.len() {
+                            let b = bytes[i];
+                            map[i] = display_pos;
+                            i += 1;
+                            if is_osc && b == 0x07 {
+                                break;
+                            }
+                            if b == b'\x1b' && i < bytes.len() && bytes[i] == b'\\' {
+                                map[i] = display_pos;
+                                i += 1;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        map[i] = display_pos;
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        let ch = original[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        for k in 1..ch_len {
+            map[i + k] = display_pos;
+        }
+        if ch == '\t' {
+            display_pos += 4;
+        } else if !ch.is_control() {
+            display_pos += ch_len;
+        }
+        i += ch_len;
+    }
+    map[original.len()] = display_pos;
+
+    ranges
+        .iter()
+        .filter_map(|&(s, e)| {
+            let ds = map[s.min(original.len())];
+            let de = map[e.min(original.len())];
+            (de > ds).then_some((ds, de))
+        })
+        .collect()
+}
+
 /// Overlays search match highlight ranges (byte offsets relative to the concatenated
 /// plain text of `spans`) onto ANSI-styled `spans`, preserving existing ANSI styles
 /// outside highlighted regions and never slicing inside a multi-byte UTF-8 character.
@@ -113,7 +207,6 @@ pub fn apply_highlight_spans(
             continue;
         }
 
-        // Collect local byte segments overlapping this span.
         let mut cursor = 0usize;
         for &(r_start, r_end) in ranges {
             if r_end <= span_start || r_start >= span_end {
@@ -254,7 +347,7 @@ mod tests {
 
     #[test]
     fn parses_sgr_colors_and_reset() {
-        let spans = parse_ansi_line("\x1b[1;31mERROR\x1b[0m ok", Style::default());
+        let spans = parse_ansi_line_with_color("\x1b[1;31mERROR\x1b[0m ok", Style::default(), true);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].content.as_ref(), "ERROR");
         assert_eq!(spans[0].style.fg, Some(Color::Red));
@@ -264,18 +357,40 @@ mod tests {
     }
 
     #[test]
-    fn strips_osc_and_non_sgr_sequences() {
-        let spans = parse_ansi_line(
-            "hi \x1b]0;malicious title\x07\x1b[2Jworld\r\n",
+    fn strips_osc_dcs_apc_pm_sos_and_non_sgr_sequences() {
+        let spans = parse_ansi_line_with_color(
+            "hi \x1b]0;malicious title\x07\x1bPtmux;payload\x1b\\\x1b_apc\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\x1b[2Jworld\r\n",
             Style::default(),
+            true,
         );
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "hi world");
     }
 
     #[test]
+    fn no_color_strips_embedded_sgr_colors() {
+        let spans = parse_ansi_line_with_color("\x1b[31mRED\x1b[0m", Style::default(), false);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content.as_ref(), "RED");
+        assert_eq!(spans[0].style, Style::default());
+    }
+
+    #[test]
+    fn remaps_highlight_spans_across_tabs() {
+        let orig = "\tat com.example.Main.crash(Main.java:42)";
+        let idx = orig.find("crash").unwrap();
+        let remapped = remap_match_spans_for_display(orig, &[(idx, idx + 5)]);
+        let display = "    at com.example.Main.crash(Main.java:42)";
+        assert_eq!(&display[remapped[0].0..remapped[0].1], "crash");
+    }
+
+    #[test]
     fn parses_256_and_rgb_colors() {
-        let spans = parse_ansi_line("\x1b[38;5;196mA\x1b[38;2;10;20;30mB", Style::default());
+        let spans = parse_ansi_line_with_color(
+            "\x1b[38;5;196mA\x1b[38;2;10;20;30mB",
+            Style::default(),
+            true,
+        );
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].style.fg, Some(Color::Indexed(196)));
         assert_eq!(spans[1].style.fg, Some(Color::Rgb(10, 20, 30)));

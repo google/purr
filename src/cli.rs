@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
@@ -38,11 +38,11 @@ pub struct CliArgs {
     )]
     pub query: String,
 
-    /// Disable the instruction preview panel on launch.
+    /// Kept for purr v2 compatibility (full-width logs are the default in v3).
     #[arg(short = 'i', long = "no-instructions", default_value_t = false)]
     pub no_instructions: bool,
 
-    /// Extra arguments passed to `adb logcat` (space-delimited or repeatable).
+    /// Extra arguments passed to `adb logcat` (quote-aware or repeatable).
     #[arg(short = 'a', long = "adb-args", allow_hyphen_values = true)]
     pub adb_args: Vec<String>,
 
@@ -59,7 +59,7 @@ pub struct CliArgs {
     #[arg(short = 's', long = "serial", env = "ANDROID_SERIAL")]
     pub serial: Option<String>,
 
-    /// Read logs from an offline logcat file (`.log`, `.txt`, `.gz`, or Android `bugreport-*.zip`).
+    /// Read logs from an offline logcat file (`.log`, `.txt`, `.gz`, `bugreport-*.zip`, or `-` for stdin).
     #[arg(short = 'f', long = "file", allow_hyphen_values = true)]
     pub file: Option<PathBuf>,
 
@@ -67,9 +67,9 @@ pub struct CliArgs {
     #[arg(long = "package")]
     pub package: Option<String>,
 
-    /// Maximum number of log lines retained in the in-memory ring buffer.
-    #[arg(long = "max-lines", default_value_t = DEFAULT_MAX_LINES)]
-    pub max_lines: usize,
+    /// Maximum number of log lines retained in the in-memory ring buffer (overrides `config.toml`).
+    #[arg(long = "max-lines")]
+    pub max_lines: Option<usize>,
 
     /// Color theme override (`dark`, `light`, `high-contrast`, `solarized`).
     #[arg(long = "theme", value_enum)]
@@ -93,14 +93,112 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    /// Expands `-a/--adb-args` values by splitting whitespace-separated tokens cleanly
-    /// without invoking any shell.
+    /// Normalizes empty/whitespace-only environment-backed values:
+    /// - `$ANDROID_SERIAL=""` -> `serial: None`
+    /// - `$PURR_ADB_PATH=""` -> `adb_path: "adb"`
+    pub fn normalized(mut self) -> Self {
+        self.serial = self.serial.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        if self.adb_path.to_str().is_some_and(|s| s.trim().is_empty()) {
+            self.adb_path = PathBuf::from("adb");
+        }
+        self
+    }
+
+    /// Returns `true` when `-f -` was explicitly passed to read logs from stdin.
+    pub fn is_explicit_stdin_file(&self) -> bool {
+        self.file.as_deref() == Some(Path::new("-"))
+    }
+
+    /// Returns `true` when input should be read from stdin (`-f -` or piped stdin with no `-f`).
+    pub fn is_stdin_mode(&self) -> bool {
+        self.is_explicit_stdin_file() || (self.file.is_none() && is_stdin_piped())
+    }
+
+    /// Expands `-a/--adb-args` values using quote-aware splitting (supporting single and double
+    /// quotes, e.g. `-a "-T '01-15 12:34:56.789'"`) without invoking any shell.
     pub fn parsed_adb_args(&self) -> Vec<String> {
         self.adb_args
             .iter()
-            .flat_map(|arg| arg.split_whitespace().map(str::to_owned))
+            .flat_map(|arg| split_args_no_shell(arg))
             .collect()
     }
+}
+
+/// Splits a command/argument string respecting single quotes (`'...'`), double quotes (`"..."`
+/// with `\"` / `\\` escapes), and backslash escapes outside quotes — with zero shell `eval`.
+pub fn split_args_no_shell(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\') {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(c);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                ch if ch.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    current.push(c);
+                }
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+
+    tokens
 }
 
 /// Returns `true` when stdin is piped/redirected rather than an interactive TTY.
@@ -135,11 +233,11 @@ mod tests {
 
     #[test]
     fn parses_default_cli_args() {
-        let args = CliArgs::parse_from(["purr"]);
+        let args = CliArgs::parse_from(["purr"]).normalized();
         assert_eq!(args.query, "");
         assert!(!args.no_instructions);
         assert_eq!(args.adb_path, PathBuf::from("adb"));
-        assert_eq!(args.max_lines, DEFAULT_MAX_LINES);
+        assert_eq!(args.max_lines, None);
         assert!(args.file.is_none());
         assert!(args.package.is_none());
     }
@@ -163,7 +261,8 @@ mod tests {
             "com.example.app",
             "--max-lines",
             "100000",
-        ]);
+        ])
+        .normalized();
         assert_eq!(args.query, "tag:ActivityManager !noisy");
         assert!(args.no_instructions);
         assert_eq!(args.parsed_adb_args(), vec!["-b", "main", "-b", "crash"]);
@@ -171,12 +270,32 @@ mod tests {
         assert_eq!(args.serial.as_deref(), Some("emulator-5554"));
         assert_eq!(args.file, Some(PathBuf::from("/tmp/log.txt")));
         assert_eq!(args.package.as_deref(), Some("com.example.app"));
-        assert_eq!(args.max_lines, 100_000);
+        assert_eq!(args.max_lines, Some(100_000));
     }
 
     #[test]
     fn allows_hyphen_value_for_legacy_fzf_file_hint() {
-        let args = CliArgs::parse_from(["purr", "-f", "--reverse"]);
+        let args = CliArgs::parse_from(["purr", "-f", "--reverse"]).normalized();
         assert_eq!(args.file, Some(PathBuf::from("--reverse")));
+        assert!(!args.is_explicit_stdin_file());
+
+        let stdin_args = CliArgs::parse_from(["purr", "-f", "-"]).normalized();
+        assert!(stdin_args.is_explicit_stdin_file());
+    }
+
+    #[test]
+    fn normalizes_empty_serial_and_adb_path() {
+        let args = CliArgs::parse_from(["purr", "-s", "   ", "-A", "  "]).normalized();
+        assert_eq!(args.serial, None);
+        assert_eq!(args.adb_path, PathBuf::from("adb"));
+    }
+
+    #[test]
+    fn quote_aware_adb_args_splitting() {
+        let args = CliArgs::parse_from(["purr", "-a", "-T '01-15 12:34:56.789' -b \"main\""]);
+        assert_eq!(
+            args.parsed_adb_args(),
+            vec!["-T", "01-15 12:34:56.789", "-b", "main"]
+        );
     }
 }

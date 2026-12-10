@@ -14,8 +14,6 @@
 
 //! ADB subprocess interface, threadtime logcat parser, streaming reader with auto-reconnect,
 //! safe `adb shell` execution, bugreport capture, and package PID resolution.
-//!
-//! Owned by the `adb` worker.
 
 pub mod client;
 pub mod mock;

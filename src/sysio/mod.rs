@@ -16,8 +16,6 @@
 //! safe external editor launch (no shell `eval`), secure 0600 XDG query history,
 //! filtered log export (`Plain` and `Jsonl`), and offline file / `.gz` / `bugreport-*.zip` /
 //! stdin log readers.
-//!
-//! Owned by the `sysio` worker.
 
 mod clipboard;
 mod editor;

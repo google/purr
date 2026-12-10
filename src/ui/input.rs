@@ -20,7 +20,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::engine::{add_tag_to_query, toggle_negated_tag_in_query};
-use crate::model::{DeviceState, ExportFormat, LogEntry, PreviewMode, StreamMode, Toast};
+use crate::model::{
+    strip_ansi_and_controls, DeviceState, ExportFormat, LogEntry, PreviewMode, StreamMode, Toast,
+};
 use crate::ui::state::{char_to_byte_index, ActiveModal, AppState, DEFAULT_TOAST_DURATION};
 
 /// Side-effectful actions requested by pure input handlers, executed by the async event loop.
@@ -30,9 +32,11 @@ pub enum UiAction {
     SelectDevice(String),
     RunAdbCommand {
         command: String,
+        req_id: u64,
     },
     FetchAdbCommandHelp {
         command: String,
+        req_id: u64,
     },
     ClearLogcat,
     CopyLines(Vec<String>),
@@ -55,8 +59,14 @@ pub fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    // Global Esc / Ctrl-C: close modal if open, otherwise exit cleanly.
-    if key.code == KeyCode::Esc || (ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+    // Ctrl-C always exits cleanly (even from startup device picker).
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        state.should_quit = true;
+        return Vec::new();
+    }
+
+    // Esc closes active modal if open, otherwise exits cleanly.
+    if key.code == KeyCode::Esc {
         if state.active_modal != ActiveModal::None {
             state.active_modal = ActiveModal::None;
             return Vec::new();
@@ -99,6 +109,7 @@ pub fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) {
                     state.selected_index = target_idx;
                     state.scroll_lock = true;
                     state.preview_scroll_offset = None;
+                    state.preview_jump_bottom = false;
                     state.adjust_scroll();
                 }
             }
@@ -108,37 +119,48 @@ pub fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) {
 }
 
 fn handle_device_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let devices = state.filtered_devices();
     match key.code {
-        KeyCode::Up | KeyCode::Char('k') => {
+        KeyCode::Up => {
             state.device_picker_index = state.device_picker_index.saturating_sub(1);
             Vec::new()
         }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if !state.devices.is_empty() {
-                state.device_picker_index =
-                    (state.device_picker_index + 1).min(state.devices.len() - 1);
+        KeyCode::Down => {
+            if !devices.is_empty() {
+                state.device_picker_index = (state.device_picker_index + 1).min(devices.len() - 1);
             }
             Vec::new()
         }
-        KeyCode::Char('r') | KeyCode::F(5) => {
+        KeyCode::F(5) => {
             state.set_toast(Toast::info("Refreshing devices..."), DEFAULT_TOAST_DURATION);
             vec![UiAction::RefreshDevices]
         }
+        KeyCode::Char('r' | 'R') if ctrl || state.device_picker_filter.is_empty() => {
+            state.set_toast(Toast::info("Refreshing devices..."), DEFAULT_TOAST_DURATION);
+            vec![UiAction::RefreshDevices]
+        }
+        KeyCode::Backspace => {
+            state.device_picker_filter.pop();
+            state.device_picker_index = 0;
+            Vec::new()
+        }
         KeyCode::Enter => {
-            if let Some(dev) = state.devices.get(state.device_picker_index).cloned() {
-                // Bug #1: refuse to connect to Offline or Unauthorized devices.
-                if matches!(dev.state, DeviceState::Offline | DeviceState::Unauthorized) {
+            if let Some(dev) = devices.get(state.device_picker_index).cloned() {
+                // Only allow connecting to devices in the ready `device` state.
+                if dev.state != DeviceState::Device {
                     state.set_toast(
                         Toast::warning(format!(
                             "Cannot connect to {} ({})",
-                            dev.serial,
-                            dev.state.as_str()
+                            strip_ansi_and_controls(&dev.serial),
+                            strip_ansi_and_controls(dev.state.as_str())
                         )),
                         DEFAULT_TOAST_DURATION,
                     );
                     return Vec::new();
                 }
                 state.active_modal = ActiveModal::None;
+                state.device_picker_filter.clear();
                 state.current_serial = Some(dev.serial.clone());
                 state.current_device = Some(dev.clone());
                 state.is_offline = false;
@@ -146,6 +168,11 @@ fn handle_device_picker_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction
             } else {
                 Vec::new()
             }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            state.device_picker_filter.push(c);
+            state.device_picker_index = 0;
+            Vec::new()
         }
         _ => Vec::new(),
     }
@@ -190,6 +217,27 @@ fn handle_history_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction
     }
 }
 
+fn enter_adb_command_view(state: &mut AppState, label: String) -> u64 {
+    state.active_modal = ActiveModal::None;
+    if state.stream_mode != StreamMode::AdbCommand {
+        state.prev_stream_mode = state.stream_mode;
+    }
+    state.stream_mode = StreamMode::AdbCommand;
+    state.preview_mode = PreviewMode::Hidden;
+    state.selected_ids.clear();
+    state.adb_cmd_store.clear();
+    state.filtered.clear();
+    state.selected_index = 0;
+    state.scroll_offset = 0;
+    state.scroll_lock = false;
+    state.set_query(String::new(), false);
+    state.adb_cmd_running = true;
+    state.adb_cmd_last = Some(label);
+    state.adb_cmd_req_id = state.adb_cmd_req_id.wrapping_add(1);
+    state.filter_dirty = true;
+    state.adb_cmd_req_id
+}
+
 fn handle_adb_command_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -198,15 +246,11 @@ fn handle_adb_command_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAc
             if cmd.is_empty() {
                 return Vec::new();
             }
-            state.active_modal = ActiveModal::None;
-            if state.stream_mode != StreamMode::AdbCommand {
-                state.prev_stream_mode = state.stream_mode;
-            }
-            state.stream_mode = StreamMode::AdbCommand;
-            state.adb_cmd_running = true;
-            state.adb_cmd_last = Some(cmd.clone());
-            state.filter_dirty = true;
-            vec![UiAction::RunAdbCommand { command: cmd }]
+            let req_id = enter_adb_command_view(state, cmd.clone());
+            vec![UiAction::RunAdbCommand {
+                command: cmd,
+                req_id,
+            }]
         }
         KeyCode::Char('h' | 'H') if ctrl => {
             let cmd = state.adb_cmd_input.trim().to_owned();
@@ -217,15 +261,11 @@ fn handle_adb_command_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAc
                 );
                 return Vec::new();
             }
-            state.active_modal = ActiveModal::None;
-            if state.stream_mode != StreamMode::AdbCommand {
-                state.prev_stream_mode = state.stream_mode;
-            }
-            state.stream_mode = StreamMode::AdbCommand;
-            state.adb_cmd_running = true;
-            state.adb_cmd_last = Some(format!("{cmd} --help"));
-            state.filter_dirty = true;
-            vec![UiAction::FetchAdbCommandHelp { command: cmd }]
+            let req_id = enter_adb_command_view(state, format!("{cmd} --help"));
+            vec![UiAction::FetchAdbCommandHelp {
+                command: cmd,
+                req_id,
+            }]
         }
         KeyCode::Backspace => {
             if state.adb_cmd_cursor > 0 {
@@ -327,7 +367,9 @@ fn handle_stats_modal_key(state: &mut AppState, key: KeyEvent) -> Vec<UiAction> 
         KeyCode::Enter => {
             if let Some(stat) = state.stats_top_tags.get(state.stats_modal_index).cloned() {
                 let updated = add_tag_to_query(&state.query, &stat.tag);
-                state.set_query(updated, true);
+                if updated != state.query {
+                    state.set_query(updated, true);
+                }
                 state.active_modal = ActiveModal::None;
                 state.set_toast(
                     Toast::info(format!("Added tag:{}", stat.tag)),
@@ -387,6 +429,8 @@ fn handle_main_key(
     alt: bool,
     shift: bool,
 ) -> Vec<UiAction> {
+    let in_adb_cmd = state.stream_mode == StreamMode::AdbCommand;
+
     // Function keys (F1-F10)
     match key.code {
         KeyCode::F(1) => {
@@ -407,6 +451,7 @@ fn handle_main_key(
         }
         KeyCode::F(5) => {
             state.active_modal = ActiveModal::DevicePicker;
+            state.device_picker_filter.clear();
             state.device_picker_index = state
                 .current_serial
                 .as_ref()
@@ -435,12 +480,16 @@ fn handle_main_key(
             state.preview_mode = PreviewMode::CurrentStreamContext;
             state.last_preview_mode = PreviewMode::CurrentStreamContext;
             state.preview_scroll_offset = None;
+            state.preview_jump_bottom = false;
+            state.adjust_scroll();
             return Vec::new();
         }
         KeyCode::F(10) => {
             state.preview_mode = PreviewMode::VerboseContext;
             state.last_preview_mode = PreviewMode::VerboseContext;
             state.preview_scroll_offset = None;
+            state.preview_jump_bottom = false;
+            state.adjust_scroll();
             return Vec::new();
         }
         _ => {}
@@ -450,17 +499,26 @@ fn handle_main_key(
     if ctrl && alt {
         match key.code {
             KeyCode::Char('s' | 'S') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Tag filters unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 if let Some(tag) = state
                     .selected_entry()
                     .map(|e| e.tag.clone())
                     .filter(|t| !t.is_empty())
                 {
                     let updated = add_tag_to_query(&state.query, &tag);
-                    state.set_query(updated, true);
-                    state.set_toast(
-                        Toast::info(format!("Added tag:{tag}")),
-                        DEFAULT_TOAST_DURATION,
-                    );
+                    if updated != state.query {
+                        state.set_query(updated, true);
+                        state.set_toast(
+                            Toast::info(format!("Added tag:{tag}")),
+                            DEFAULT_TOAST_DURATION,
+                        );
+                    }
                 } else {
                     state.set_toast(
                         Toast::warning("No tag on selected line"),
@@ -470,6 +528,13 @@ fn handle_main_key(
                 return Vec::new();
             }
             KeyCode::Char('d' | 'D') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Tag filters unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 if let Some(tag) = state
                     .selected_entry()
                     .map(|e| e.tag.clone())
@@ -490,6 +555,13 @@ fn handle_main_key(
                 return Vec::new();
             }
             KeyCode::Char('t' | 'T') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Trim unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 state.trim_after_id = None;
                 state.trim_timestamp = None;
                 state.scroll_lock = false;
@@ -543,23 +615,7 @@ fn handle_main_key(
     if alt && !ctrl {
         match key.code {
             KeyCode::Char('d' | 'D') => {
-                let token = "level:debug";
-                let updated = if state
-                    .query
-                    .split_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case(token))
-                {
-                    state
-                        .query
-                        .split_whitespace()
-                        .filter(|t| !t.eq_ignore_ascii_case(token))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else if state.query.trim().is_empty() {
-                    token.to_owned()
-                } else {
-                    format!("{} {token}", state.query.trim_end())
-                };
+                let updated = toggle_debug_level_preserving_quotes(&state.query);
                 state.set_query(updated, true);
                 return Vec::new();
             }
@@ -621,7 +677,8 @@ fn handle_main_key(
                 state.active_modal = ActiveModal::Presets;
                 return Vec::new();
             }
-            KeyCode::Char(']') => {
+            // Prev / Next bookmark: Alt-, (prev), Alt-. or Alt-] (next) — avoids Alt-[ CSI collision.
+            KeyCode::Char('.' | ']') => {
                 if !state.jump_to_next_bookmark(true) {
                     state.set_toast(
                         Toast::info("No bookmarked entries in filtered view"),
@@ -630,7 +687,7 @@ fn handle_main_key(
                 }
                 return Vec::new();
             }
-            KeyCode::Char('[') => {
+            KeyCode::Char(',') => {
                 if !state.jump_to_next_bookmark(false) {
                     state.set_toast(
                         Toast::info("No bookmarked entries in filtered view"),
@@ -663,6 +720,7 @@ fn handle_main_key(
                     state.last_preview_mode = state.preview_mode;
                     state.preview_mode = PreviewMode::Hidden;
                 }
+                state.adjust_scroll();
                 return Vec::new();
             }
             KeyCode::Char('r' | 'R') => {
@@ -707,6 +765,8 @@ fn handle_main_key(
             }
             KeyCode::Char('j' | 'J') => {
                 state.sort_mode = state.sort_mode.toggle();
+                state.preview_scroll_offset = None;
+                state.preview_jump_bottom = false;
                 state.filter_dirty = true;
                 state.set_toast(
                     Toast::info(format!("Sort: {}", state.sort_mode.label())),
@@ -715,8 +775,17 @@ fn handle_main_key(
                 return Vec::new();
             }
             KeyCode::Char('u' | 'U') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Unique mode unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 state.unique_mode = !state.unique_mode;
                 state.scroll_lock = false;
+                state.preview_scroll_offset = None;
+                state.preview_jump_bottom = false;
                 state.filter_dirty = true;
                 let label = if state.unique_mode { "ON" } else { "OFF" };
                 state.set_toast(
@@ -726,6 +795,13 @@ fn handle_main_key(
                 return Vec::new();
             }
             KeyCode::Char('b' | 'B') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Bookmarks unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 if let Some(id) = state.selected_entry_id() {
                     if state.bookmarks.remove(&id) {
                         state.set_toast(
@@ -748,6 +824,13 @@ fn handle_main_key(
                 return Vec::new();
             }
             KeyCode::Char('t' | 'T') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Trim unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 if let Some(entry) = state.selected_entry().cloned() {
                     state.trim_after_id = Some(entry.id);
                     state.trim_timestamp = entry.timestamp.clone();
@@ -767,6 +850,13 @@ fn handle_main_key(
                 return Vec::new();
             }
             KeyCode::Char('w' | 'W') => {
+                if in_adb_cmd {
+                    state.set_toast(
+                        Toast::info("Wipe logcat unavailable in ADB Command mode"),
+                        DEFAULT_TOAST_DURATION,
+                    );
+                    return Vec::new();
+                }
                 state.store.clear();
                 state.filtered.clear();
                 state.selected_ids.clear();
@@ -797,23 +887,25 @@ fn handle_main_key(
                 return vec![UiAction::CopyLines(lines)];
             }
             KeyCode::Char('v' | 'V') => {
-                let (lines, line_number) = if !state.selected_ids.is_empty() {
+                let (lines, line_number) = if state.selected_ids.len() > 1 {
                     (state.selected_lines_or_current(), Some(1))
-                } else if let Some(target_id) = state.selected_entry_id() {
-                    // Match purr v2 `-C 500`: open ±500 lines around cursor in current stream.
-                    let window = state.active_store().context_window(
-                        target_id,
-                        500,
-                        Some(state.stream_mode),
-                    );
-                    let line_no = window
-                        .iter()
-                        .position(|e| e.id == target_id)
-                        .map(|idx| idx + 1);
-                    let raw_lines = window.into_iter().map(|e| e.raw.clone()).collect();
-                    (raw_lines, line_no)
                 } else {
-                    (Vec::new(), None)
+                    let target_id = if state.selected_ids.len() == 1 {
+                        state.selected_ids.iter().next().copied()
+                    } else {
+                        state.selected_entry_id()
+                    };
+                    if let Some(id) = target_id {
+                        let window =
+                            state
+                                .active_store()
+                                .context_window(id, 500, Some(state.stream_mode));
+                        let line_no = window.iter().position(|e| e.id == id).map(|idx| idx + 1);
+                        let raw_lines = window.into_iter().map(|e| e.raw.clone()).collect();
+                        (raw_lines, line_no)
+                    } else {
+                        (Vec::new(), None)
+                    }
                 };
                 if lines.is_empty() {
                     state.set_toast(
@@ -822,6 +914,7 @@ fn handle_main_key(
                     );
                     return Vec::new();
                 }
+                state.selected_ids.clear();
                 return vec![UiAction::OpenInEditor { lines, line_number }];
             }
             // In standard Unix terminals (without Kitty keyboard protocol), Ctrl-\ sends
@@ -865,29 +958,46 @@ fn handle_main_key(
         let base_preview = state
             .preview_scroll_offset
             .unwrap_or_else(|| state.last_preview_scroll.get());
+        let max_preview = state.last_preview_max_scroll.get();
         match key.code {
             KeyCode::Up => {
+                state.preview_jump_bottom = false;
                 state.preview_scroll_offset = Some(base_preview.saturating_sub(1));
                 return Vec::new();
             }
             KeyCode::Down => {
-                state.preview_scroll_offset = Some(base_preview.saturating_add(1));
+                state.preview_jump_bottom = false;
+                let next = base_preview.saturating_add(1);
+                state.preview_scroll_offset = Some(if max_preview > 0 {
+                    next.min(max_preview)
+                } else {
+                    next
+                });
                 return Vec::new();
             }
             KeyCode::PageUp => {
+                state.preview_jump_bottom = false;
                 state.preview_scroll_offset = Some(base_preview.saturating_sub(10));
                 return Vec::new();
             }
             KeyCode::PageDown => {
-                state.preview_scroll_offset = Some(base_preview.saturating_add(10));
+                state.preview_jump_bottom = false;
+                let next = base_preview.saturating_add(10);
+                state.preview_scroll_offset = Some(if max_preview > 0 {
+                    next.min(max_preview)
+                } else {
+                    next
+                });
                 return Vec::new();
             }
             KeyCode::Home => {
+                state.preview_jump_bottom = false;
                 state.preview_scroll_offset = Some(0);
                 return Vec::new();
             }
             KeyCode::End => {
-                state.preview_scroll_offset = Some(usize::MAX / 2);
+                state.preview_jump_bottom = true;
+                state.preview_scroll_offset = None;
                 return Vec::new();
             }
             KeyCode::Left => {
@@ -902,7 +1012,7 @@ fn handle_main_key(
         }
     }
 
-    // Unmodified keys: navigation, Tab multi-select, ? help, and query editing
+    // Unmodified keys (plus BackTab): navigation, Tab/Shift-Tab multi-select, ? help, query editing
     match key.code {
         KeyCode::Up => {
             state.move_cursor_by(-1);
@@ -923,6 +1033,7 @@ fn handle_main_key(
                 state.selected_index = 0;
                 state.scroll_lock = true;
                 state.preview_scroll_offset = None;
+                state.preview_jump_bottom = false;
                 state.adjust_scroll();
             }
         }
@@ -931,6 +1042,7 @@ fn handle_main_key(
                 state.selected_index = state.filtered.len() - 1;
                 state.scroll_lock = false;
                 state.preview_scroll_offset = None;
+                state.preview_jump_bottom = false;
                 state.adjust_scroll();
             }
         }
@@ -941,6 +1053,20 @@ fn handle_main_key(
                 }
                 if state.selected_index + 1 < state.filtered.len() {
                     state.move_cursor_by(1);
+                }
+            }
+        }
+        KeyCode::BackTab => {
+            if let Some(id) = state.selected_entry_id() {
+                if !state.selected_ids.remove(&id) {
+                    state.selected_ids.insert(id);
+                }
+                if state.selected_index > 0 {
+                    state.selected_index -= 1;
+                    state.scroll_lock = true;
+                    state.preview_scroll_offset = None;
+                    state.preview_jump_bottom = false;
+                    state.adjust_scroll();
                 }
             }
         }
@@ -974,13 +1100,53 @@ fn set_stream_mode(state: &mut AppState, mode: StreamMode) {
     if state.stream_mode != mode {
         state.stream_mode = mode;
         state.prev_stream_mode = mode;
+        state.selected_ids.clear();
         state.scroll_lock = false;
         state.filter_dirty = true;
         state.preview_scroll_offset = None;
+        state.preview_jump_bottom = false;
         state.set_toast(
             Toast::info(format!("Stream: {}", mode.label())),
             std::time::Duration::from_secs(2),
         );
+    }
+}
+
+/// Toggles standalone `level:debug` token in `query` without disturbing quoted phrases.
+fn toggle_debug_level_preserving_quotes(query: &str) -> String {
+    let mut in_quotes = false;
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut start: Option<usize> = None;
+
+    for (idx, ch) in query.char_indices() {
+        if ch == '"' {
+            if start.is_none() {
+                start = Some(idx);
+            }
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            if let Some(s) = start.take() {
+                tokens.push(&query[s..idx]);
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&query[s..]);
+    }
+
+    let token = "level:debug";
+    if tokens.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+        tokens
+            .into_iter()
+            .filter(|t| !t.eq_ignore_ascii_case(token))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else if query.trim().is_empty() {
+        token.to_owned()
+    } else {
+        format!("{} {token}", query.trim_end())
     }
 }
 

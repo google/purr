@@ -15,13 +15,14 @@
 //! Filtered log export (`Plain` and `Jsonl`) and offline file / stdin / `.gz` / `bugreport-*.zip`
 //! logcat readers with multiline stack-trace awareness and decompression safety caps.
 
+use std::cmp::Reverse;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use chrono::Local;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use zip::ZipArchive;
 
 use crate::adb::LogcatLineParser;
@@ -100,7 +101,7 @@ fn sanitize_prefix(prefix: &str) -> String {
     }
 }
 
-/// Opens a unique timestamped file in `output_dir` with the given `prefix` and `extension`.
+/// Opens a unique timestamped file in `output_dir` with `0o600` permissions on Unix.
 fn create_unique_export_file(
     output_dir: &Path,
     prefix: &str,
@@ -123,7 +124,14 @@ fn create_unique_export_file(
             format!("{safe_prefix}_{timestamp}_{attempt}.{extension}")
         };
         let path = output_dir.join(filename);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
@@ -137,6 +145,37 @@ fn create_unique_export_file(
         "failed to allocate unique export file in {}",
         output_dir.display()
     )
+}
+
+/// Creates/truncates `path` with `0o600` permissions on Unix.
+fn create_private_export_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create export directory {}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed to create export file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                format!(
+                    "failed to set 0600 permissions on export file {}",
+                    path.display()
+                )
+            },
+        )?;
+    }
+    Ok(file)
 }
 
 fn write_entries_with_format<W: Write>(
@@ -167,7 +206,7 @@ fn write_entries_with_format<W: Write>(
     Ok(())
 }
 
-/// Exports `entries` to a timestamped file under `dir` using `format` (`Plain` `.log` or
+/// Exports `entries` to a timestamped `0600` file under `dir` using `format` (`Plain` `.log` or
 /// `Jsonl` `.jsonl`) and returns the written path.
 pub fn export_logs_with_format(
     dir: &Path,
@@ -180,22 +219,19 @@ pub fn export_logs_with_format(
     Ok(path)
 }
 
-/// Writes `entries` to an explicit target `path` using `format` (`Plain` or `Jsonl`).
+/// Writes `entries` to an explicit target `path` (`0600` on Unix) using `format` (`Plain` or
+/// `Jsonl`).
 pub fn export_logs_to_path_with_format(
     path: &Path,
     entries: &[&LogEntry],
     format: ExportFormat,
 ) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create export directory {}", parent.display()))?;
-    }
-    let file = File::create(path)
-        .with_context(|| format!("failed to create export file {}", path.display()))?;
+    let file = create_private_export_file(path)?;
     write_entries_with_format(BufWriter::new(file), entries, format, path)
 }
 
-/// Exports raw `lines` to a timestamped `.log` file under `output_dir` and returns the written path.
+/// Exports raw `lines` to a timestamped `0600` `.log` file under `output_dir` and returns the
+/// written path.
 pub fn export_logs(lines: &[String], output_dir: &Path, prefix: &str) -> Result<PathBuf> {
     let (path, file) =
         create_unique_export_file(output_dir, prefix, ExportFormat::Plain.extension())?;
@@ -210,14 +246,9 @@ pub fn export_logs(lines: &[String], output_dir: &Path, prefix: &str) -> Result<
     Ok(path)
 }
 
-/// Writes raw `lines` cleanly to an explicit target `path`.
+/// Writes raw `lines` cleanly to an explicit target `path` (`0600` on Unix).
 pub fn export_logs_to_path(lines: &[String], path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create export directory {}", parent.display()))?;
-    }
-    let file = File::create(path)
-        .with_context(|| format!("failed to create export file {}", path.display()))?;
+    let file = create_private_export_file(path)?;
     let mut writer = BufWriter::new(file);
     for line in lines {
         writer.write_all(line.as_bytes())?;
@@ -229,10 +260,25 @@ pub fn export_logs_to_path(lines: &[String], path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reads and parses all log lines from an offline file.
+/// Reads up to `buf.len()` bytes from `reader`, retrying short reads until full or EOF.
+fn read_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+/// Reads and parses all log lines from an offline file or non-seekable FIFO (`<(...)`).
 ///
-/// Automatically detects and decompresses `.gz` files and Android `bugreport-*.zip` archives
-/// (with a 256 MiB decompression safety cap), preserving multiline stack-trace metadata.
+/// Automatically detects and decompresses `.gz` files (including multi-member gzip streams) and
+/// Android `bugreport-*.zip` archives (with a 256 MiB decompression safety cap), preserving
+/// multiline stack-trace metadata.
 pub fn read_logs_from_file(path: &Path) -> Result<Vec<LogEntry>> {
     let mut file = File::open(path).map_err(|err| {
         let looks_like_flag = path.to_str().is_some_and(|s| s.starts_with('-'));
@@ -248,11 +294,8 @@ pub fn read_logs_from_file(path: &Path) -> Result<Vec<LogEntry>> {
     })?;
 
     let mut magic = [0u8; 4];
-    let magic_len = file
-        .read(&mut magic)
+    let magic_len = read_prefix(&mut file, &mut magic)
         .with_context(|| format!("failed to probe header of {}", path.display()))?;
-    file.rewind()
-        .with_context(|| format!("failed to rewind {}", path.display()))?;
 
     let ext = path
         .extension()
@@ -267,22 +310,48 @@ pub fn read_logs_from_file(path: &Path) -> Result<Vec<LogEntry>> {
             && magic[1] == b'K'
             && matches!((magic[2], magic[3]), (0x03, 0x04) | (0x05, 0x06)));
 
-    if is_gzip {
-        return read_logs_from_gzip(file, MAX_DECOMPRESSED_BYTES)
-            .with_context(|| format!("failed to read gzip log file {}", path.display()));
-    }
     if is_zip {
+        file.rewind()
+            .with_context(|| format!("failed to rewind zip archive {}", path.display()))?;
         return read_logs_from_zip(file, MAX_DECOMPRESSED_BYTES)
             .with_context(|| format!("failed to read zip archive {}", path.display()));
     }
 
-    read_logs_from_reader(BufReader::new(file))
+    // Chain the probed prefix bytes back in front of `file` so non-seekable FIFOs / `<(...)`
+    // work without calling `rewind()`.
+    let chained = Cursor::new(magic[..magic_len].to_vec()).chain(file);
+
+    if is_gzip {
+        return read_logs_from_gzip(chained, MAX_DECOMPRESSED_BYTES)
+            .with_context(|| format!("failed to read gzip log file {}", path.display()));
+    }
+
+    read_logs_from_reader(BufReader::new(chained))
 }
 
 fn read_logs_from_gzip<R: Read>(reader: R, max_bytes: u64) -> Result<Vec<LogEntry>> {
-    let decoder = GzDecoder::new(reader);
+    let decoder = MultiGzDecoder::new(reader);
     let limited = LimitedReader::new(decoder, max_bytes);
     read_logs_from_reader(BufReader::new(limited))
+}
+
+/// Sort key for Android `FS/data/misc/logd/logcat*` entries so older rotated logs come FIRST and
+/// the newest `logcat` file comes LAST: `logcat.10` -> ... -> `logcat.02` -> `logcat.01` -> `logcat`.
+fn logd_chronological_sort_key(name: &str) -> (u8, Reverse<u64>, &str) {
+    let file_name = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name);
+    if let Some(num) = file_name
+        .strip_prefix("logcat.")
+        .and_then(|suffix| suffix.parse::<u64>().ok())
+    {
+        (0, Reverse(num), name)
+    } else if file_name == "logcat" {
+        (2, Reverse(0), name)
+    } else {
+        (1, Reverse(0), name)
+    }
 }
 
 fn read_logs_from_zip<R: Read + Seek>(reader: R, max_bytes: u64) -> Result<Vec<LogEntry>> {
@@ -315,9 +384,10 @@ fn read_logs_from_zip<R: Read + Seek>(reader: R, max_bytes: u64) -> Result<Vec<L
         }
     }
 
-    // 1. Prefer `FS/data/misc/logd/logcat*` entries if present.
+    // 1. Prefer `FS/data/misc/logd/logcat*` entries if present, ordered oldest -> newest.
     if !logd_names.is_empty() {
-        logd_names.sort();
+        logd_names
+            .sort_by(|a, b| logd_chronological_sort_key(a).cmp(&logd_chronological_sort_key(b)));
         let mut entries = Vec::new();
         let mut next_id: u64 = 1;
         let mut remaining_budget = max_bytes;
@@ -376,11 +446,11 @@ fn is_bugreport_log_section_header(line: &str) -> bool {
 }
 
 /// Extracts `------ SYSTEM LOG` / `------ MAIN AND SYSTEM LOG` sections from a bugreport text
-/// stream, or falls back to parsing the full stream when no bugreport section headers are present.
+/// stream (resetting `LogcatLineParser` between sections), or falls back to parsing the full
+/// stream when no bugreport section headers are present.
 fn read_bugreport_txt_logs<R: BufRead>(mut reader: R) -> Result<Vec<LogEntry>> {
     let mut all_lines = Vec::new();
-    let mut section_lines = Vec::new();
-    let mut found_section = false;
+    let mut sections: Vec<Vec<String>> = Vec::new();
     let mut in_section = false;
     let mut buf = Vec::new();
 
@@ -401,31 +471,38 @@ fn read_bugreport_txt_logs<R: BufRead>(mut reader: R) -> Result<Vec<LogEntry>> {
         let line = String::from_utf8_lossy(&buf).into_owned();
 
         if is_bugreport_log_section_header(&line) {
-            found_section = true;
+            sections.push(Vec::new());
             in_section = true;
             continue;
         }
         if in_section {
             if line.starts_with("------ ") {
                 in_section = false;
-            } else {
-                section_lines.push(line);
+            } else if let Some(current) = sections.last_mut() {
+                current.push(line);
             }
-        } else if !found_section {
+        } else if sections.is_empty() {
             all_lines.push(line);
         }
     }
 
-    let lines_to_parse = if found_section {
-        section_lines
-    } else {
-        all_lines
-    };
-
     let mut parser = LogcatLineParser::new();
-    let mut entries = Vec::with_capacity(lines_to_parse.len());
-    for (idx, line) in lines_to_parse.iter().enumerate() {
-        entries.push(parser.parse_line(line, (idx as u64) + 1));
+    let mut entries = Vec::new();
+    let mut next_id: u64 = 1;
+
+    if !sections.is_empty() {
+        for section in &sections {
+            parser.reset();
+            for line in section {
+                entries.push(parser.parse_line(line, next_id));
+                next_id += 1;
+            }
+        }
+    } else {
+        for line in &all_lines {
+            entries.push(parser.parse_line(line, next_id));
+            next_id += 1;
+        }
     }
     Ok(entries)
 }
@@ -504,6 +581,34 @@ mod tests {
         // Second export in the same second should get a unique suffix, not clobber.
         let path2 = export_logs(&lines, dir.path(), "../evil/prefix").unwrap();
         assert_ne!(path, path2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exported_files_have_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"04-19 14:23:01.123  1234  5678 I Sensitive: token=secret\n";
+        let entries = read_logs_from_reader(Cursor::new(&data[..])).unwrap();
+        let refs: Vec<&LogEntry> = entries.iter().collect();
+
+        let log_path =
+            export_logs_with_format(dir.path(), &refs, "priv", ExportFormat::Plain).unwrap();
+        let jsonl_path =
+            export_logs_with_format(dir.path(), &refs, "priv", ExportFormat::Jsonl).unwrap();
+        let explicit_path = dir.path().join("explicit.jsonl");
+        export_logs_to_path_with_format(&explicit_path, &refs, ExportFormat::Jsonl).unwrap();
+
+        for path in [&log_path, &jsonl_path, &explicit_path] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "expected 0600 permissions on {}",
+                path.display()
+            );
+        }
     }
 
     #[test]
@@ -585,27 +690,36 @@ mod tests {
     }
 
     #[test]
-    fn read_logs_from_gzip_file() {
+    fn read_logs_from_multi_member_gzip_file() {
         let dir = tempfile::tempdir().unwrap();
         let gz_path = dir.path().join("logcat.txt.gz");
 
-        let payload = "04-19 14:23:01.123  100  200 E GzipTag: boom\n\
+        let member1 = "04-19 14:23:01.123  100  200 E GzipTag: boom\n\
                        \tat com.example.Gzip.run(Gzip.kt:7)\n";
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(payload.as_bytes()).unwrap();
-        let compressed = encoder.finish().unwrap();
-        std::fs::write(&gz_path, &compressed).unwrap();
+        let member2 = "04-19 14:23:02.456  100  200 I GzipTag2: second member\n";
+
+        let mut enc1 = GzEncoder::new(Vec::new(), Compression::default());
+        enc1.write_all(member1.as_bytes()).unwrap();
+        let mut combined = enc1.finish().unwrap();
+
+        let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+        enc2.write_all(member2.as_bytes()).unwrap();
+        combined.extend_from_slice(&enc2.finish().unwrap());
+
+        std::fs::write(&gz_path, &combined).unwrap();
 
         let entries = read_logs_from_file(&gz_path).unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].tag, "GzipTag");
         assert_eq!(entries[0].level, LogLevel::Error);
         assert!(entries[1].is_continuation);
         assert_eq!(entries[1].tag, "GzipTag");
+        assert_eq!(entries[2].tag, "GzipTag2");
+        assert_eq!(entries[2].message, "second member");
     }
 
     #[test]
-    fn read_logs_from_bugreport_zip_prefers_logd_files() {
+    fn read_logs_from_bugreport_zip_orders_rotated_logd_oldest_to_newest() {
         let dir = tempfile::tempdir().unwrap();
         let zip_path = dir.path().join("bugreport-pixel9-2026.zip");
 
@@ -614,19 +728,28 @@ mod tests {
             let mut zw = ZipWriter::new(&mut buf);
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-            zw.start_file("FS/data/misc/logd/logcat.01", opts).unwrap();
-            zw.write_all(b"04-19 14:20:00.001  100  101 I OldTag: earlier\n")
-                .unwrap();
-
+            // Insert intentionally out of chronological order.
             zw.start_file("FS/data/misc/logd/logcat", opts).unwrap();
             zw.write_all(
-                b"04-19 14:21:00.002  100  101 E NewTag: crash\n\tat Foo.bar(Foo.java:1)\n",
+                b"04-19 14:22:00.003  100  101 E NewestTag: crash\n\tat Foo.bar(Foo.java:1)\n",
             )
             .unwrap();
 
+            zw.start_file("FS/data/misc/logd/logcat.01", opts).unwrap();
+            zw.write_all(b"04-19 14:21:00.002  100  101 I MidTag: middle\n")
+                .unwrap();
+
+            zw.start_file("FS/data/misc/logd/logcat.02", opts).unwrap();
+            zw.write_all(b"04-19 14:20:00.001  100  101 I OlderTag: older\n")
+                .unwrap();
+
+            zw.start_file("FS/data/misc/logd/logcat.10", opts).unwrap();
+            zw.write_all(b"04-19 14:19:00.000  100  101 I OldestTag: oldest\n")
+                .unwrap();
+
             zw.start_file("bugreport-pixel9-2026.txt", opts).unwrap();
             zw.write_all(
-                b"------ SYSTEM LOG (logcat) ------\n04-19 14:22:00.003  1  2 I Ignored: txt\n",
+                b"------ SYSTEM LOG (logcat) ------\n04-19 14:23:00.004  1  2 I Ignored: txt\n",
             )
             .unwrap();
 
@@ -635,17 +758,17 @@ mod tests {
         std::fs::write(&zip_path, buf.into_inner()).unwrap();
 
         let entries = read_logs_from_file(&zip_path).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].id, 1);
-        assert_eq!(entries[0].tag, "NewTag");
-        assert!(entries[1].is_continuation);
-        assert_eq!(entries[1].tag, "NewTag");
-        assert_eq!(entries[2].id, 3);
-        assert_eq!(entries[2].tag, "OldTag");
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].tag, "OldestTag");
+        assert_eq!(entries[1].tag, "OlderTag");
+        assert_eq!(entries[2].tag, "MidTag");
+        assert_eq!(entries[3].tag, "NewestTag");
+        assert!(entries[4].is_continuation);
+        assert_eq!(entries[4].tag, "NewestTag");
     }
 
     #[test]
-    fn read_logs_from_bugreport_zip_extracts_system_log_section() {
+    fn read_logs_from_bugreport_zip_extracts_sections_and_resets_parser() {
         let dir = tempfile::tempdir().unwrap();
         let zip_path = dir.path().join("bugreport-section.zip");
 
@@ -663,6 +786,10 @@ Total PSS: 123456K
 ------ 0.123s was the duration of 'MAIN AND SYSTEM LOG' ------
 ------ EVENT LOG ------
 04-19 14:23:03.000  500  501 I EventTag: ignored outside section
+------ SYSTEM LOG (logcat -b system) ------
+unstructured header in second section
+04-19 14:23:04.000  500  501 W SecondTag: resumed
+------ 0.050s was the duration of 'SYSTEM LOG' ------
 ";
 
         let mut buf = Cursor::new(Vec::new());
@@ -676,11 +803,15 @@ Total PSS: 123456K
         std::fs::write(&zip_path, buf.into_inner()).unwrap();
 
         let entries = read_logs_from_file(&zip_path).unwrap();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].tag, "SysTag");
         assert_eq!(entries[1].tag, "CrashTag");
         assert!(entries[2].is_continuation);
         assert_eq!(entries[2].tag, "CrashTag");
+        // Second section must NOT inherit `CrashTag` from the first section.
+        assert!(!entries[3].is_continuation);
+        assert_eq!(entries[3].raw, "unstructured header in second section");
+        assert_eq!(entries[4].tag, "SecondTag");
     }
 
     #[test]
